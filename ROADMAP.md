@@ -4,7 +4,7 @@ Status tracker for every phase and lesson. The status glyphs in this file feed
 the website (`site/build.js` parses them into `site/data.js`); do not change
 their shape.
 
-Total estimated time: ~164 hours, at your own pace.
+Total estimated time: ~172 hours, at your own pace.
 
 **Legend:** ✅ Complete &nbsp;·&nbsp; 🚧 In Progress &nbsp;·&nbsp; ⬚ Planned
 
@@ -362,3 +362,24 @@ Total estimated time: ~164 hours, at your own pace.
 | 14 | Design a key-value cache to save the results of the most recent web server queries | ✅ | ~90 min |
 | 15 | The Learning Continues | ✅ | ~30 min |
 
+
+## Phase 21: Distributed Data Systems (DDIA Foundations) — ✅ (~9 hours)
+
+> The theory underneath every data-system decision. Each lesson is an adapted version of a chapter from Martin Kleppmann's *Designing Data-Intensive Applications* (2nd ed., O'Reilly 2020), with the original narrative preserved and cross-references wired to the rest of the course.
+
+| # | Lesson | Status | Est. |
+|---|--------|--------|------|
+| 01 | Trade-Offs in Data Systems Architecture | ✅ | ~40 min |
+| 02 | Defining Nonfunctional Requirements | ✅ | ~35 min |
+| 03 | Data Models and Query Languages | ✅ | ~55 min |
+| 04 | Storage and Retrieval | ✅ | ~60 min |
+| 05 | Encoding and Evolution | ✅ | ~50 min |
+| 06 | Replication | ✅ | ~60 min |
+| 07 | Sharding (Partitioning) | ✅ | ~45 min |
+| 08 | Transactions | ✅ | ~60 min |
+| 09 | The Trouble with Distributed Systems | ✅ | ~55 min |
+| 10 | Consistency and Consensus | ✅ | ~60 min |
+| 11 | Batch Processing | ✅ | ~45 min |
+| 12 | Stream Processing | ✅ | ~50 min |
+| 13 | A Philosophy of Streaming Systems | ✅ | ~40 min |
+| 14 | Doing the Right Thing | ✅ | ~30 min |

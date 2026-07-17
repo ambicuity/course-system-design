@@ -4,8 +4,8 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-1A2E2A?style=flat-square&labelColor=ECFFF7" alt="MIT License"></a>
-  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/lessons-249-2557E2?style=flat-square&labelColor=ECFFF7" alt="249 lessons"></a>
-  <a href="#contents"><img src="https://img.shields.io/badge/phases-21-2557E2?style=flat-square&labelColor=ECFFF7" alt="21 phases"></a>
+  <a href="ROADMAP.md"><img src="https://img.shields.io/badge/lessons-263-2557E2?style=flat-square&labelColor=ECFFF7" alt="263 lessons"></a>
+  <a href="#contents"><img src="https://img.shields.io/badge/phases-22-2557E2?style=flat-square&labelColor=ECFFF7" alt="22 phases"></a>
 </p>
 
 <p align="center"><sub>by <b>Ritesh Rana</b> &nbsp;·&nbsp; <a href="mailto:contact@riteshrana.engineer">contact@riteshrana.engineer</a></sub></p>
@@ -14,7 +14,7 @@
 ░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒░░░▒▒▒
 ```
 
-> **249 lessons. 21 phases. ~164 hours.** Every core system design
+> **263 lessons. 22 phases. ~172 hours.** Every core system design
 > concept, every classic interview problem, and the distributed-systems theory underneath —
 > built up from first principles. Free, open source, MIT.
 >
@@ -26,7 +26,7 @@ Most system design material is a pile of disconnected diagrams. A load-balancer 
 Kafka explainer there, a YouTube walkthrough somewhere else. The pieces rarely line up. You can
 recite "use a cache" but can't say *which* cache, *where*, or what breaks when it goes stale.
 
-This curriculum is the spine. 21 phases, 249 lessons. Networking at one end, full
+This curriculum is the spine. 22 phases, 263 lessons. Networking at one end, full
 system-design interviews at the other. Every concept is grounded before the design problems that
 depend on it. By the time you design YouTube or a payment system, you already know the caching,
 sharding, queueing, and consistency tradeoffs underneath.
@@ -55,7 +55,7 @@ phases/<NN>-<phase-name>/<NN>-<lesson-name>/
 
 ## Contents
 
-21 phases. Click any phase to expand its lesson list.
+22 phases. Click any phase to expand its lesson list.
 
 <a id="phase-0"></a>
 ### Phase 0: System Design Foundations `12 lessons`
@@ -490,6 +490,31 @@ phases/<NN>-<phase-name>/<NN>-<lesson-name>/
 | 13 | [Design a system that scales to millions of users on AWS](phases/20-object-oriented-and-applied-design/13-scaling-aws/) | Build | Python |
 | 14 | [Design a key-value cache to save the results of the most recent web server queries](phases/20-object-oriented-and-applied-design/14-query-cache/) | Build | Python |
 | 15 | [The Learning Continues](phases/20-object-oriented-and-applied-design/15-the-learning-continues/) | Learn | — |
+
+</details>
+
+<details id="phase-21">
+<summary><b>Phase 21 — Distributed Data Systems (DDIA Foundations)</b> &nbsp;<code>14 lessons</code>&nbsp; <em>The theory underneath every data-system decision — adapted from Martin Kleppmann's *Designing Data-Intensive Applications*.</em></summary>
+<br/>
+
+> The chapters that should be read *before* you reach for any database, queue, or replication scheme. Each lesson is an adapted version of a chapter from the second edition of *Designing Data-Intensive Applications* (O'Reilly, 2020), with the original narrative preserved and cross-references wired to the rest of this course.
+
+| # | Lesson | Type | Lang |
+|:---:|--------|:----:|------|
+| 01 | [Trade-Offs in Data Systems Architecture](phases/21-distributed-data-systems/01-trade-offs-in-data-systems/) | Learn | — |
+| 02 | [Defining Nonfunctional Requirements](phases/21-distributed-data-systems/02-defining-nonfunctional-requirements/) | Learn | — |
+| 03 | [Data Models and Query Languages](phases/21-distributed-data-systems/03-data-models-and-query-languages/) | Learn | — |
+| 04 | [Storage and Retrieval](phases/21-distributed-data-systems/04-storage-and-retrieval/) | Learn | — |
+| 05 | [Encoding and Evolution](phases/21-distributed-data-systems/05-encoding-and-evolution/) | Learn | — |
+| 06 | [Replication](phases/21-distributed-data-systems/06-replication/) | Learn | — |
+| 07 | [Sharding (Partitioning)](phases/21-distributed-data-systems/07-sharding-partitioning/) | Learn | — |
+| 08 | [Transactions](phases/21-distributed-data-systems/08-transactions/) | Learn | — |
+| 09 | [The Trouble with Distributed Systems](phases/21-distributed-data-systems/09-the-trouble-with-distributed-systems/) | Learn | — |
+| 10 | [Consistency and Consensus](phases/21-distributed-data-systems/10-consistency-and-consensus/) | Learn | — |
+| 11 | [Batch Processing](phases/21-distributed-data-systems/11-batch-processing/) | Learn | — |
+| 12 | [Stream Processing](phases/21-distributed-data-systems/12-stream-processing/) | Learn | — |
+| 13 | [A Philosophy of Streaming Systems](phases/21-distributed-data-systems/13-a-philosophy-of-streaming-systems/) | Learn | — |
+| 14 | [Doing the Right Thing](phases/21-distributed-data-systems/14-doing-the-right-thing/) | Learn | — |
 
 </details>
 
