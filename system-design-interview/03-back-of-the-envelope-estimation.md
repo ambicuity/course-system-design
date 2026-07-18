@@ -1,539 +1,379 @@
 # Back-of-the-Envelope Estimation
 
-## Overview
+## The Problem
 
-Back-of-the-envelope estimation involves creating rough calculations using thought experiments and standard performance metrics to evaluate whether system designs meet requirements.
+Somewhere in the first ten minutes of a system design conversation, someone will ask how big the thing you're proposing actually needs to be — not "is it scalable" in the abstract, but how many requests per second hit the write path at 8pm on a Friday, how many terabytes accumulate in a year, how much bandwidth the load balancer needs during a launch spike. Without rough numbers on the spot, every architectural choice afterward is a guess dressed up as an opinion. A single-region Postgres instance and a globally sharded key-value store are both "correct" answers to a request with no numbers attached — the numbers are what make one of them wrong.
 
-The skill is less about arithmetic and more about choosing which number to anchor on. A senior engineer hearing "10 million users" does not run — they reach for the right constants (QPS, storage-per-user, cache hit rate), state their assumptions, and produce a workload shape in under two minutes. The interview signal is the chain of reasoning, not the last digit.
+The reason this is hard is you're producing a defensible number from almost nothing: a one-line product description, maybe a rough user count, and your own judgment about human behavior. There's no dataset to query — you decide how often an average person checks a feed, how skewed traffic is between an idle Tuesday and a viral Saturday, all in your head, out loud, while someone watches you write on a whiteboard. Get the assumptions wrong by 10x and you size a cluster wrong by 10x; get the units wrong (bits vs. bytes) and you're off by another 8x on top.
 
-## Core Concepts
+What makes this transferable, not interview theater, is that the same arithmetic shows up before every capacity-planning meeting, every "one shard or four" decision, and every postmortem asking "did we know this was coming." Estimation isn't a warm-up before the real design work — it's the constraint that tells you which parts of that work matter.
 
-### Power of Two
+## Requirements and Scope
 
-Understanding data volume units is essential for accurate calculations in distributed systems.
+Before any arithmetic, pin down what you're building and for whom. Our running example: **Concourse**, a fictional platform handling ticket gate check-in and seat-side food ordering for a chain of sports arenas.
 
-| Power | Approximate Value | Full Name | Short Name |
-|-------|-------------------|-----------|-----------|
-| 10 | 1 Thousand | 1 Kilobyte | 1 KB |
-| 20 | 1 Million | 1 Megabyte | 1 MB |
-| 30 | 1 Billion | 1 Gigabyte | 1 GB |
-| 40 | 1 Trillion | 1 Terabyte | 1 TB |
-| 50 | 1 Quadrillion | 1 Petabyte | 1 PB |
+**Functional requirements**
 
-A byte consists of 8 bits; one ASCII character uses 1 byte of memory.
+- A ticket holder scans a QR code at a gate turnstile and is checked in.
+- A ticket holder browses a venue's concession menu from their seat and places an order.
+- Kitchen staff see incoming orders on a queue display and mark them fulfilled.
+- The ticket holder gets a push notification when the order is ready for pickup or delivery.
 
-#### Why Power-of-Two Mental Math Matters
+**Nonfunctional requirements (our own assumed numbers)**
 
-Hardware addresses and sizes are powers of two. A 32-bit pointer can address 2^32 = ~4 billion values. A 64-bit pointer can address 2^64. SSDs are sold in "GB" but the actual byte count is `1000^3` (decimal GB) while the OS reports `1024^3` (GiB). Memory pages are 4 KB = 2^12. Network MTUs are typically 1500 bytes. Internalizing these numbers lets you sanity-check estimates quickly without reaching for a calculator.
+- The network serves **40 arenas**, averaging **40,000** seats each.
+- On a busy Saturday, all 40 arenas host events simultaneously — peak concurrency of **1.6 million** attendees.
+- Gate check-in must respond in under **300ms at p99** (no backed-up turnstile lines).
+- Order placement must respond in under **500ms at p99**.
+- Target availability is **99.95%** — a brief Tuesday-matinee outage is a non-event, a sold-out Saturday outage is a real incident.
+- Order and check-in data must be retained for **5 years** for reconciliation and fraud investigation.
 
-#### Useful Sanity Numbers
+**Scoping questions worth asking out loud**
 
-- 2^10 = ~1 thousand (K, Ki, Kilo)
-- 2^20 = ~1 million (M, Mi, Mega)
-- 2^30 = ~1 billion (G, Gi, Giga)
-- 2^32 = ~4 billion (the "4G boundary")
-- 2^40 = ~1 trillion (T, Ti, Tera)
-- 2^50 = ~1 quadrillion (P, Pi, Peta)
+- Is payment processing in scope, or does this hand off to an external processor and store a reference?
+- Do gate scanners need to work offline when a venue's network blips?
+- Is menu content (photos, prices) served here or by a separate CDN layer?
+- Do we need real-time inventory sync with kitchen POS, or is inventory eventually consistent?
+- Is this single-region, or do some venues need data residency guarantees?
 
-A common trick: `2^10 ≈ 10^3`, so `2^30 ≈ 10^9`. Good enough for back-of-envelope; bad enough that you should state your conversion out loud.
+Asking these first keeps your numbers honest — if payments are out of scope, you don't need to size a ledger service, and that changes the whole shape of the estimate.
 
-### Latency Numbers Every Programmer Should Know
+## Back-of-the-Envelope
 
-Key operation timing reference (as of 2010, updated perspectives shown in 2020 visualization):
+Let's turn the assumptions above into numbers you could defend on a whiteboard.
 
-| Operation | Time |
-|-----------|------|
-| L1 cache reference | 0.5 ns |
-| Branch mispredict | 5 ns |
-| L2 cache reference | 7 ns |
-| Mutex lock/unlock | 100 ns |
-| Main memory reference | 100 ns |
-| Compress 1K bytes with Zippy | 10 µs |
-| Send 2K bytes over 1 Gbps network | 20 µs |
-| Read 1 MB sequentially from memory | 250 µs |
-| Round trip within same datacenter | 500 µs |
-| Disk seek | 10 ms |
-| Read 1 MB from network | 10 ms |
-| Read 1 MB sequentially from disk | 30 ms |
-| Send packet CA→Netherlands→CA | 150 ms |
-
-#### Time Unit Conversions
-- 1 ns = 10⁻⁹ seconds
-- 1 µs = 10⁻⁶ seconds = 1,000 ns
-- 1 ms = 10⁻³ seconds = 1,000 µs = 1,000,000 ns
-
-#### Key Insights from Latency Analysis
-
-- Memory operations are significantly faster than disk operations
-- Disk seeks should be avoided when possible
-- Simple compression algorithms execute quickly
-- Data compression before network transmission improves efficiency
-- Data centers located in different regions experience noticeable transmission delays
-
-### Updated Latency Numbers (2010 → 2020 → 2024)
-
-The classic Jeff Dean "Numbers Every Programmer Should Know" table has been refreshed multiple times. The 2020 update adjusted several entries downward as commodity hardware improved:
-
-| Operation | 2010 | 2020 | Trend |
-|---|---|---|---|
-| L1 cache reference | 0.5 ns | ~1 ns | CPU clocks got slower in absolute terms; cache larger |
-| Main memory reference | 100 ns | ~100 ns | DDR5 latency flat — bandwidth grew, latency didn't |
-| SSD random read | (n/a) | ~100 µs | NVMe SSDs replaced spinning disks |
-| 1 Gbps network send (2 KB) | 20 µs | 20 µs | Stable for a decade |
-| 10 Gbps network send (2 KB) | (n/a) | ~2 µs | Now common on commodity NICs |
-| Round trip within datacenter | 500 µs | ~500 µs | Light speed in fiber is the floor |
-| Disk seek | 10 ms | n/a | Spinning disks no longer the default |
-| SSD random read | n/a | 100 µs | New baseline |
-| CA→Netherlands→CA | 150 ms | ~150 ms | Constrained by geography and the speed of light |
-| CA→Sydney→CA | (n/a) | ~200 ms | Adds ~50 ms for trans-Pacific fiber |
-
-The single most important takeaway: **main memory latency has not improved in 15 years**. Bandwidth has exploded; latency has barely moved. Anything that touches memory at scale (caches, indexes, in-memory stores) wins on bandwidth, not on reducing that 100 ns.
-
-### Availability Numbers
-
-High availability represents the percentage of time a system operates continuously. Range typically spans 99% to 100%.
-
-#### Service Level Agreements (SLAs)
-
-SLAs formally define uptime guarantees between service providers and customers. Major cloud providers (Amazon, Google, Microsoft) target 99.9% or higher availability.
-
-#### Availability Metrics
-
-| Availability % | Downtime per Day | Downtime per Week | Downtime per Month | Downtime per Year |
-|---|---|---|---|---|
-| 99% | 14.40 minutes | 1.68 hours | 7.31 hours | 3.65 days |
-| 99.99% | 8.64 seconds | 1.01 minutes | 4.38 minutes | 52.60 minutes |
-| 99.999% | 864 milliseconds | 6.05 seconds | 26.30 seconds | 5.26 minutes |
-| 99.9999% | 86.40 milliseconds | 604.80 seconds | 2.63 seconds | 31.56 seconds |
-
-#### Why "Five Nines" Is a Marketing Number
-
-"99.999% availability" sounds aspirational but is rarely measured end-to-end. Realistic numbers:
-- A single EC2 instance: ~99.9% per AWS SLA.
-- A multi-AZ service: ~99.99%.
-- A well-designed multi-region active-active product: ~99.999% in absolute best case, with several minutes per year of dependency-induced outage (third-party APIs, DNS, certificates).
-
-The interview lesson: when a product says "five nines," ask which component. A 99.999% database in front of a 99.9% identity provider is a 99.9% system.
-
-#### The Math of "nines"
+**Step 1 — Check-in QPS.**
+Peak attendance across all 40 arenas: 1.6 million people, arriving over a roughly 90-minute gate window.
 
 ```
-Downtime per year = (1 - availability) * 365 * 24 * 3600 seconds
-
-99%    → 3.65 days/year
-99.9%  → 8.77 hours/year
-99.99% → 52.6 minutes/year
-99.999%→ 5.26 minutes/year
-99.9999% → 31.6 seconds/year
+90 minutes = 5,400 seconds
+average check-in QPS = 1,600,000 / 5,400 ≈ 296 QPS
 ```
 
-This is the conversion you should be able to do in your head during an interview.
-
-## Practical Example: Twitter QPS and Storage Estimation
-
-### Assumptions
-- 300 million monthly active users
-- 50% daily active users
-- Average 2 tweets per user daily
-- 10% of tweets contain media
-- 5-year data retention
-
-### QPS Calculations
-
-**Daily Active Users:** 300 million × 50% = 150 million
-
-**Standard QPS:** 150 million × 2 tweets ÷ 86,400 seconds ≈ 3,500
-
-**Peak QPS:** 2 × Standard QPS ≈ 7,000
-
-### Storage Requirements
-
-**Per-tweet average sizes:**
-- Tweet ID: 64 bytes
-- Text: 140 bytes
-- Media: 1 MB
-
-**Daily media storage:** 150 million × 2 × 10% × 1 MB = 30 TB
-
-**Five-year retention:** 30 TB × 365 days × 5 years ≈ 55 PB
-
----
-
-## Best Practices for Estimation
-
-### Rounding and Approximation
-Simplify complex arithmetic during interviews. Example: "99,987 ÷ 9.1" becomes "100,000 ÷ 10." Precision matters less than demonstrating sound reasoning.
-
-### Documentation Strategy
-- Write down all assumptions for later reference
-- Include units with all numerical values to prevent confusion
-- Use clear labels (e.g., "5 MB" rather than ambiguous "5")
-
-### Common Estimation Categories
-Practice calculating:
-- Queries per second (QPS)
-- Peak QPS
-- Storage requirements
-- Cache requirements
-- Number of servers needed
-
-### Estimation Hygiene
-
-1. **State assumptions out loud** before computing. "Assuming 50% of MAU are DAU, that gives us 150 M daily active users."
-2. **Anchor on at most three numbers** — QPS, storage/day, and bytes/second. Everything else is derivative.
-3. **Sanity-check orders of magnitude.** If your estimate says "10 GB/day for a photo-heavy product," you have missed a zero somewhere.
-4. **Round aggressively.** Three significant figures is plenty. The interviewer is grading reasoning, not arithmetic.
-5. **Use a worked-example pattern.** Write `100 M users × 10 req/day / 86_400 s/day ≈ 11 K QPS`. The structure of the equation is the deliverable.
-6. **Always compute both average and peak.** Peak is usually 2x average for consumer products and 10x average for B2B SaaS with batch patterns.
-
----
-
-## Back-of-the-Envelope Math — Worked Examples
-
-### Example 1: 3.2 PB/day Write Throughput
-
-> Question: "If a system writes 3.2 PB per day, what is the average write throughput?"
+The last 10 minutes before first pitch are the worst of it. Assuming a 3x burst factor over the average:
 
 ```
-3.2 PB/day = 3.2 * 10^15 bytes/day
-Seconds per day = 86_400
-Write throughput = 3.2e15 / 86_400 ≈ 3.7e10 B/s
-                            = 37 GB/s
-                            = ~296 Gbps (assuming 8/10 encoding)
+peak check-in QPS ≈ 296 × 3 ≈ 890 QPS
 ```
 
-That is roughly the bandwidth of a saturated 400 GbE link, sustained 24/7. Three implications for the design:
-- A single writer is unrealistic. You need fan-in across hundreds of nodes, or you write directly to object storage with multiple parallel uploads.
-- A single 1 Gbps NIC cannot carry this. 40 Gbps NICs minimum, and likely 100 Gbps.
-- The receiving storage must be horizontally scalable (S3, HDFS, custom blob store).
-
-### Example 2: Image-Sharing Service, 10 M DAU
-
-**Assumptions:**
-- 10 M DAU
-- Each user uploads 2 images/day, fetches 30 images/day
-- Average image: 500 KB upload, 200 KB served (with CDN compression)
-- 10-year retention
-
-**Storage:**
+**Step 2 — Order QPS.**
+Assume 35% of attendees place at least one order during a 2.5-hour event, averaging 1.4 orders per ordering user.
 
 ```
-Uploads/day = 10e6 * 2 = 20 M images/day
-Bytes/day   = 20e6 * 500 KB = 10 TB/day raw
-10 years     = 10 * 365 * 10 TB ≈ 36.5 PB raw
-With 2x replication                       ≈ 73 PB
+ordering users = 1,600,000 × 0.35 = 560,000
+total orders   = 560,000 × 1.4  = 784,000 orders
 ```
 
-**QPS:**
+Orders cluster around halftime. Say 40% land in a 20-minute halftime window across the network:
 
 ```
-Read  QPS = 10e6 * 30 / 86_400 ≈ 3,500 (avg)  → 7,000 peak
-Write QPS = 10e6 *  2 / 86_400 ≈   230 (avg)  →   500 peak
+halftime orders = 784,000 × 0.40 = 313,600
+halftime window = 20 min = 1,200 s
+average halftime QPS = 313,600 / 1,200 ≈ 261 QPS
 ```
 
-**Bandwidth (assuming 70% CDN hit rate):**
+The first five minutes take the brunt of it — call it 50% of the halftime volume:
 
 ```
-Origin egress = 30% * 3,500 * 200 KB ≈ 210 MB/s = 1.7 Gbps
-CDN egress    = 100% * 3,500 * 200 KB ≈ 700 MB/s = 5.6 Gbps
+peak order QPS = (313,600 × 0.50) / 300 s ≈ 523 QPS
 ```
 
-**Object store requests (GETs):** ~3,500/s sustained — most CDNs do this easily.
+**Worked example: sizing the order-write path.**
+The write side of Concourse needs roughly 523 QPS peak on ordering and 890 QPS peak on check-in — call it **~1,400 QPS combined peak**, with headroom to 2–3x that (≈3,000–4,000 QPS) so a worse-than-modeled Saturday doesn't page anyone.
 
-### Example 3: Search Engine, 1 B Documents
-
-```
-Average document = 10 KB
-Total corpus     = 1e9 * 10 KB = 10 TB
-With 3x replication across data centers   ≈ 30 TB
-
-Inverted index ≈ 30-50% of raw text size (rough heuristic)
-                ≈ 10 TB of index
-
-QPS at 100 M DAU, 10 searches/day each:
-100e6 * 10 / 86_400 ≈ 11.5 K QPS avg
-Peak (3x) ≈ 35 K QPS
-
-Per query cost: ~5-10 disk seeks or ~50 MB scanned from inverted index.
-35 K QPS * 5 seeks = 175 K IOPS — well within a modern SSD cluster.
-```
-
-The point is not the specific answer; it is the shape: corpus size sets storage, query volume sets QPS, IOPS is the bottleneck for search.
-
-### Example 4: URL Shortener, 100 M URLs/month
+**Step 3 — Storage.**
+An order record (id, seat, items, timestamps, price, status) runs about 1KB with index overhead. A check-in record is more compact — call it 200 bytes.
 
 ```
-Writes/month = 100 M
-Writes/day   = ~3.3 M
-Writes/sec   = ~38 average, ~100 peak
-
-Storage per URL: 500 bytes (original + short + metadata + expiry)
-Storage/year     = 1.2 B URLs * 500 B = 600 GB/year
-Read:write ratio ~ 100:1 for short URLs
-Reads/sec       = ~3,800 avg, ~10,000 peak
+orders per peak Saturday    = 784,000 × 1 KB   ≈ 784 MB
+check-ins per peak Saturday = 1,600,000 × 200 B ≈ 320 MB
 ```
 
-Tiny system by modern standards. Single Postgres with read replicas and a Redis cache. The interview answer is "this is small enough that you should call it out — don't over-engineer."
-
-### Example 5: Video Streaming, 50 M DAU
-
-**Assumptions:**
-- 50 M DAU, 2 hours/day average watch time
-- 5 Mbps average bitrate (1080p H.264)
-
-**Egress bandwidth:**
+Across 40 arenas' overlapping seasons, assume ~150 peak-Saturday-sized event days per year:
 
 ```
-Total minutes/day = 50e6 * 120 = 6e9 minutes
-Total bytes/day   = 6e9 * 60s * 5 Mbps / 8 = 2.25e15 bytes ≈ 2.25 PB/day
-Average bps       = 2.25e15 / 86_400 ≈ 26 TB/s ≈ 208 Tbps
+orders/year    ≈ 784 MB × 150  ≈ 117.6 GB
+check-ins/year ≈ 320 MB × 150  ≈ 48 GB
+raw/year       ≈ 165.6 GB
 ```
 
-At 208 Tbps of egress, you do not even consider building this yourself — you sign with a CDN (Cloudflare, Akamai, Fastly, Cloudfront) and pay per-GB egress. The interview lesson: when the math exceeds the capacity of any single vendor's offering, your architecture is "use the vendor."
-
----
-
-## ASCII Architecture Diagrams
-
-### 1. Estimation-Driven Capacity Plan
+Over 5 years' retention, that's ~**828 GB** of raw data. Add 3x replication and ~1.3x for indexes and backups:
 
 ```
-                  ┌──────────────────────────────────────────┐
-                  │       Inputs (state assumptions)          │
-                  │  DAU, req/user/day, payload size,        │
-                  │  read:write ratio, retention             │
-                  └──────────────────┬───────────────────────┘
-                                     │
-                  ┌──────────────────┼───────────────────────┐
-                  ▼                  ▼                       ▼
-          ┌──────────────┐   ┌──────────────┐        ┌──────────────┐
-          │  QPS model   │   │ Storage model│        │ Bandwidth    │
-          │ avg / peak   │   │ raw / rep /  │        │ ingress /   │
-          │              │   │ index / arch │        │ egress      │
-          └──────┬───────┘   └──────┬───────┘        └──────┬───────┘
-                 │                  │                       │
-                 └──────────────────┼───────────────────────┘
-                                    ▼
-                  ┌──────────────────────────────────────────┐
-                  │        Topology decision                  │
-                  │  web nodes / DB sharding / cache size    │
-                  │  CDN strategy / queue partitions         │
-                  └──────────────────────────────────────────┘
+828 GB × 3 × 1.3 ≈ 3.2 TB
 ```
 
-The diagram is a reminder that every architectural decision is downstream of three numbers.
+That's trivially small for modern storage — the finding here isn't the size, it's that it's small, which tells you not to over-engineer this piece.
 
-### 2. Latency Budget Allocation Across One Request
-
-```
-       Total budget: 200 ms (p99) for a typical web request
-
-       ┌──────────────────────────────────────────────────────────┐
-       │ TLS handshake       30 ms   ████                          │
-       │ L4 LB               1 ms    █                             │
-       │ L7 gateway          5 ms    █                             │
-       │ App server          10 ms   █                             │
-       │ Cache lookup        2 ms    █                             │
-       │ DB query (cache hit)   20 ms   ███                       │
-       │ DB query (cache miss) 80 ms   ████████                  │
-       │ Service B call      15 ms   ██                           │
-       │ Response serialization 5 ms  █                          │
-       │ Other overhead      ~30 ms (network, GC, jitter)        │
-       └──────────────────────────────────────────────────────────┘
-       Total: ~200 ms p99
-```
-
-When an interviewer asks "where does latency come from?", draw this and argue which numbers to cut first. The answer is almost always "the DB cache miss path" or "the cross-service call."
-
-### 3. Storage Growth Curve (Linear vs Compaction)
+**Step 4 — Bandwidth.**
+Order submissions are small JSON payloads — 2KB request, 2KB response.
 
 ```
-       Cumulative bytes
-            ▲
-            │
-   100 PB ─ │                                            X  ← raw (10y retention, 2x replication)
-            │                                         ╱
-            │                                      ╱
-    50 PB ─ │                                   ╱  X  ← after 50% compression
-            │                                ╱
-            │                             ╱
-    25 PB ─ │                          ╱ X     ← after dedup & compaction
-            │                       ╱
-            │                    ╱
-            │                 ╱
-            │              ╱
-            │           ╱
-            │        ╱
-            │     ╱
-            │  ╱
-       0   └──────────────────────────────────────────────► time
-            Y0      Y2      Y4      Y6      Y8     Y10
+peak inbound  = 523 QPS × 2 KB ≈ 1.05 MB/s ≈ 8.4 Mbps
+peak outbound ≈ 8.4 Mbps
 ```
 
-Storage estimates should always show three lines: raw, after compression, after compaction/dedup. Real systems hit the bottom curve because of repeated content (images of cats are remarkably redundant).
+Menu images are excluded — served from a CDN, not the core ordering service — exactly the scoping decision that keeps a bandwidth estimate from ballooning.
 
----
+**Step 5 — Memory / cache.**
+Each of the 40 venues has a menu dataset (names, prices, availability — not images) of roughly 5MB.
 
-## Trade-off Tables
+```
+total hot menu data = 40 × 5 MB = 200 MB
+```
 
-### Estimation Approach: Top-Down vs Bottom-Up
+That fits comfortably in a small Redis cluster — the read side isn't the bottleneck here, the write bursts at check-in and halftime are.
 
-| Dimension | Top-Down (assume DAU, derive capacity) | Bottom-Up (sum per-feature capacity) |
+## High-Level Architecture
+
+A one-line summary before the diagram: mobile clients hit an API gateway that fans out to a check-in service and an ordering service, each backed by its own storage and cache, with an async queue decoupling order placement from kitchen fulfillment.
+
+```mermaid
+flowchart LR
+    A["Mobile app"] --> B["API gateway"]
+    B --> C["Check-in service"]
+    B --> D["Ordering service"]
+    B --> I["Menu cache (Redis)"]
+    C --> E["Ticket DB (sharded Postgres)"]
+    D --> F["Order queue (Kafka)"]
+    D --> H["Order DB (Cassandra)"]
+    F --> G["Kitchen display service"]
+    G --> J["Push notification service"]
+    J --> A
+```
+
+The check-in service is deliberately simple and synchronous: a scan either finds a valid, unused ticket in the sharded ticket store or it doesn't, and the turnstile needs an answer inside its 300ms budget. The ordering service, by contrast, accepts a write, publishes it to a queue, and returns immediately — the kitchen display service consumes at its own pace, which keeps a halftime burst from becoming an outage. The menu cache sits in front of both services because menu reads outnumber every other read by a wide margin. None of this was chosen first — it falls out of the numbers computed above, which is the whole point of the estimate.
+
+A trace through the check-in path shows where that 300ms budget goes:
+
+```mermaid
+sequenceDiagram
+    participant App as Mobile app
+    participant GW as API gateway
+    participant Svc as Check-in service
+    participant Cache as Redis cache
+    participant DB as Ticket DB
+    App->>GW: Scan QR code
+    GW->>Svc: Validate ticket
+    Svc->>Cache: Lookup ticket status
+    Cache-->>Svc: Cache miss
+    Svc->>DB: Read ticket record
+    DB-->>Svc: Ticket valid
+    Svc->>Cache: Write-through cache
+    Svc-->>GW: Check-in confirmed
+    GW-->>App: Green checkmark
+```
+
+On a cache hit this finishes in low single-digit milliseconds; the cache-miss path shown here still comfortably clears 300ms — the memory-vs-disk gap covered in the deep dive below.
+
+## Deep Dives
+
+### Why estimation matters in design discussions
+
+Estimation is a forcing function. Without it, a design conversation drifts into abstract trade-offs — "eventual vs. strong consistency," "SQL vs. NoSQL" — argued as matters of taste. With rough numbers on the table, most of those debates resolve themselves. A system doing 50 QPS with 10GB of data doesn't need a sharded, eventually-consistent store; a single well-tuned relational database with a read replica wins on every axis that matters, including "how many 2am pages does this generate." A system doing 500,000 writes/second with petabytes of data can't be served by that same database, no matter how well-tuned. The numbers don't settle every argument, but they eliminate the ones that were never real arguments — they were vibes. Estimation also forces assumptions into the open before they calcify: a cheap correction on a whiteboard beats an expensive one after storage is already provisioned.
+
+### Powers of two, data-size intuition, and latency orders of magnitude
+
+Two failure modes account for most estimation errors: sloppy unit conversion, and no felt sense for how slow "slow" actually is. A kibibyte (KiB) is 1,024 bytes; "kilobyte" (KB) is colloquially used for the same thing though the SI definition is 1,000 bytes, and the gap compounds as you go up. What matters isn't the pedantically correct definition — it's *labeling your units and staying consistent within one calculation* so a reviewer can follow without re-deriving it. Also keep bits and bytes straight: throughput is quoted in bits/sec, storage and payloads in bytes — forgetting the ÷8 is the single most common silent 8x error in a live estimate.
+
+On latency, you want a felt sense for how these compare, because it tells you where your budget actually goes:
+
+| Operation | Order of magnitude | Why it matters |
 |---|---|---|
-| Speed | Fast — answers in 90 seconds | Slow — every feature needs a number |
-| Accuracy | Medium — depends on assumption quality | High when done thoroughly, garbage if any feature is wrong |
-| Right for | Interviews, executive summaries | Final design docs, capacity planning before launch |
-| Risk | Missing a major workload (a single hot feature may dwarf everything else) | Doubly-counting shared infrastructure, or missing dependencies |
-| Interview signal | Shows you can reason from a single number | Shows you can decompose a system but can run out of time |
+| L1/L2 cache reference | ~1 ns | Why in-process caches beat everything |
+| Main memory (RAM) access | ~100 ns | "Free" for capacity-planning purposes |
+| SSD random read | ~10–100 μs | ~100-1,000x slower than RAM |
+| 1MB sequential SSD read | ~1 ms | Batching beats random access |
+| Spinning disk seek | ~5–10 ms | 100x slower than SSD; still used for cold archival tiers |
+| Round trip, same datacenter | ~0.5 ms | The "free" hop for cache/DB calls |
+| Round trip, same continent | ~30–60 ms | Cost of a cross-region synchronous call |
+| Round trip, cross-continent | ~150–250 ms | Why globally-replicated writes are hard |
 
-### Storage Format Choices (Cost vs Performance vs Operational)
+The value here isn't the exact numbers, it's the *ratios*: a cross-region round trip costs about 300 sequential SSD reads. A synchronous cross-region call inside a 300ms budget spends most of it on one hop, before any real work happens.
 
-| Format | $/GB-month | Read perf | Write perf | Operational | Best for |
+### Availability nines and the downtime budget
+
+"Four nines" (99.99%) sounds like a small step up from "three nines" (99.9%), but the downtime budgets are not close:
+
+| Availability | Downtime per year | Downtime per month | Downtime per day |
+|---|---|---|---|
+| 99% (two nines) | ~3.65 days | ~7.3 hours | ~14.4 minutes |
+| 99.9% (three nines) | ~8.76 hours | ~43.8 minutes | ~86.4 seconds |
+| 99.95% | ~4.38 hours | ~21.9 minutes | ~43.2 seconds |
+| 99.99% (four nines) | ~52.6 minutes | ~4.38 minutes | ~8.64 seconds |
+| 99.999% (five nines) | ~5.26 minutes | ~26.3 seconds | ~0.86 seconds |
+
+**Worked example: does Concourse's 99.95% target make sense?**
+At 99.95%, the annual downtime budget is about 4.38 hours. Concourse's traffic is extremely spiky — most of the year is quiet weekday concession stands, with risk concentrated in ~150 peak event-days. A single 20-minute outage during a sold-out halftime rush burns 7.7% of the *entire annual* budget on one incident. That's what a blended annual percentage hides: peak-window availability matters far more than the year-round average, so the real SLA conversation should target a stricter number — say 99.99% — specifically for the 40-odd hours per year that count.
+
+Each additional nine costs roughly an order of magnitude more effort — multi-AZ becomes multi-region, manual failover becomes automated quorum-based failover. Ask what a target costs to reach, not just what it sounds like on a slide.
+
+### A repeatable method for QPS, storage, bandwidth, and memory
+
+Estimation stops feeling like guessing once you run it through the same sequence every time:
+
+```mermaid
+flowchart TD
+    A["Define scope & assumptions"] --> B["Estimate user base (MAU/DAU)"]
+    B --> C["Derive average QPS"]
+    C --> D["Apply a peak factor"]
+    D --> E["Estimate storage per record"]
+    E --> F["Project storage over the retention window"]
+    F --> G["Estimate bandwidth: QPS x payload size"]
+    G --> H["Estimate memory for the hot working set"]
+    H --> I["Sanity-check against known reference systems"]
+```
+
+Notes on steps people habitually skip:
+
+- **Peak factor isn't one number.** Diurnal swings might be 2-3x; a launch or halftime rush can be 5-10x on top.
+- **Storage per record needs metadata, not just payload.** Timestamps, keys, and index overhead routinely double a row's "obvious" size.
+- **Bandwidth is bidirectional and asymmetric.** Estimate upload and download separately — they're rarely equal.
+- **Sanity-check is not optional.** If your math implies 50 petabytes of RAM, find the error before presenting the number.
+
+The QPS derivation, formalized — the piece people most often get backwards:
+
+```
+average_qps = (daily_active_users * actions_per_user_per_day) / seconds_per_day
+peak_qps    = average_qps * peak_factor
+```
+
+### Two fully worked estimates, plus rounding tactics and common mistakes
+
+**Worked example: Fernweg, a photo-sharing app.**
+Assume 80 million monthly active users, 35% active on a given day.
+
+```
+DAU = 80,000,000 × 0.35 = 28,000,000
+uploads/day = 28,000,000 × 0.4 photos/DAU = 11,200,000
+average upload QPS = 11,200,000 / 86,400 ≈ 130 QPS
+peak upload QPS (4x evening peak) ≈ 519 QPS
+```
+
+Reads dominate uploads roughly 20:1 (people scroll far more than they post):
+
+```
+average read QPS ≈ 130 × 20 = 2,600 QPS
+peak read QPS ≈ 2,600 × 4 ≈ 10,400 QPS
+```
+
+Each photo stores an original (~2MB) plus derived thumbnails (~0.5MB) ≈ 2.5MB total:
+
+```
+daily storage ≈ 11,200,000 × 2.5 MB ≈ 28 TB/day
+annual (before replication) ≈ 28 TB × 365 ≈ 10.2 PB/year
+with 1.5x erasure-coding overhead ≈ 15.3 PB/year of actual footprint
+```
+
+That number is the tell: Fernweg needs tiered hot/warm/cold storage from day one, not a single object-store bucket with no lifecycle policy.
+
+**Worked example: Relay, a chat service.**
+Assume 30 million DAU sending an average of 40 messages/day each.
+
+```
+messages/day = 30,000,000 × 40 = 1,200,000,000
+average write QPS = 1,200,000,000 / 86,400 ≈ 13,889 QPS
+peak write QPS (3x) ≈ 41,667 QPS
+```
+
+Messages fan out to an average of 3 recipients (other devices plus one or two people):
+
+```
+delivery events/day ≈ 3,600,000,000
+peak delivery QPS ≈ 125,000 QPS
+```
+
+A text message plus metadata averages ~250 bytes (media is stored separately by pointer):
+
+```
+daily text storage ≈ 1,200,000,000 × 250 B = 300 GB/day
+annual ≈ 109.5 TB/year; with 2-yr retention × 3x replication ≈ 657 TB
+```
+
+The load-bearing conclusion is the *shape*: peak delivery QPS (125,000) is nearly 10x average write QPS (13,889) — the fan-out path, not the write itself, is where this system fails first.
+
+**Rounding tactics.** Round early and generously — 86,400 seconds/day becomes ~100,000 for faster mental math; 365 days becomes 400 as an upward safety margin. Say the rounding out loud so it reads as simplification, not error.
+
+**Common mistakes:** average QPS where peak was the question; forgetting replication/index overhead; conflating bits and bytes; assuming uniform traffic that clearly isn't; chasing precision when the goal is a defensible order of magnitude.
+
+## Trade-offs
+
+Different ways of absorbing peak load imply different operational realities. None is universally "correct" — the estimate you just did tells you which row fits.
+
+| Strategy | Latency under peak | Complexity | Cost | Consistency impact | Operational burden |
 |---|---|---|---|---|---|
-| Local NVMe SSD | ~$0.10 | Excellent | Excellent | Medium | Hot working set |
-| EBS gp3 (AWS) | ~$0.08 | Good | Good | Low | Persistent block storage |
-| S3 Standard | ~$0.023 | Slow per-object | Slow per-object | Very low | Object storage, large blobs |
-| S3 IA | ~$0.0125 | Slow, retrieval fee | Slow | Very low | Infrequently read |
-| S3 Glacier | ~$0.004 | Minutes to hours | Slow | Very low | Backups, archives |
-| HDFS on commodity | ~$0.02-0.05 | Good (sequential) | Good (large writes) | High | Hadoop-era analytics |
-| Tape (offline) | ~$0.001 | Minutes | Slow | Very high | Compliance archival |
+| Fixed over-provisioning for worst-case peak | Best | Low | High (idle most of the year) | None | Low — nothing to tune |
+| Autoscaling on load metrics | Good, with ramp-up lag | Medium | Medium | None | Medium — needs tuned policies, warm pools |
+| Queue-based load leveling | Higher (user sees "received," not "ready") | Medium | Low | Weaker — eventual, not immediate | Medium — queue depth monitoring, dead-letter handling |
+| Multi-region active-active | Best globally, worst to run | High | High | Needs conflict resolution | High — replication, failover drills, split-brain handling |
 
-A real cost optimization story is "tier by access pattern": hot in SSD, warm in standard object storage, cold in archival. The interview version is "move data to cheaper tiers as it ages."
+For Concourse, ordering fits queue-based load leveling — nobody expects concession food instantly. Check-in, with its hard 300ms requirement, needs fixed over-provisioning or pre-warmed autoscaling timed to the known schedule instead.
 
-### Caching Strategy Trade-offs
+## Failure Modes and Pitfalls
 
-| Strategy | Stale-read risk | Cache size | Origin load | Latency |
-|---|---|---|---|---|
-| No cache | None | 0 | 100% | DB-bound |
-| Read-through with TTL | Yes, until TTL | Working set | Reduced by hit rate | Cache-bound (fast) |
-| Write-through | None (cache reflects DB) | Same as DB rows | Same as DB | Cache + DB latency |
-| Write-behind | Higher (loss window) | Same as DB rows | Batched | Fast writes, slower durability |
-| Refresh-ahead | Low | Working set + headroom | Smoothed | Pre-warmed |
+**Confusing average with peak.** The most common mistake in interviews and production alike: size a system to average QPS, then get knocked over when traffic — which was always going to peak several times higher — arrives.
 
----
+**Thundering herd after a deploy or cache flush.** Capacity math assuming a warm cache falls apart the moment a deploy or eviction sends the same traffic straight to a database never sized for it. Estimate cold-cache behavior explicitly.
 
-## Real-World Case Studies
+**Ignoring skew.** "Average orders per user" hides that a handful of venues (a sold-out playoff game) will vastly exceed the network-wide average. Sizing for the average and routing playoff traffic through Tuesday-sized infrastructure is a classic way to get paged.
 
-### 1. Google's Original "Numbers Every Programmer Should Know"
+**Silent unit errors.** Bits vs. bytes, KB vs. KiB — these compound. An estimate of "80 Mbps" meaning "80 MBps" undersizes network capacity by 8x and won't surface until the peak event.
 
-Jeff Dean's 2010 talk at Stanford ("Designs, Lessons and Advice from Building Large-Scale Distributed Systems") is the canonical source of the latency table. The talk was honest about the limits of his measurements: numbers were on specific hardware at a specific point in time. The 2020 refresh by Dean and others adjusted the table for modern hardware (NVMe SSDs replaced spinning disks; 10 GbE became standard). For an interview, the value of citing this table is showing that you understand the order-of-magnitude gap between memory (100 ns) and disk (10 ms) — about five orders of magnitude. Source: Jeff Dean, "Designs, Lessons and Advice from Building Large Distributed Systems," LADIS 2009; Peter Norvig, "Teach Yourself Programming in Ten Years."
+**Treating retention as an afterthought.** Storage estimates covering only "current" data while ignoring a stated retention requirement routinely underestimate footprint by an order of magnitude once compliance needs surface.
 
-### 2. Twitter's Storage Estimation at IPO
+**Autoscaling lag versus burst speed.** A burst spiking in under 60 seconds can be over before autoscaling detects and provisions — why scheduled, event-aware scaling beats reactive autoscaling for known-timing spikes.
 
-When Twitter filed its S-1 in 2013, it disclosed serving ~2 billion timeline deliveries per day from ~150 million monthly actives. The math:
-- 200 M monthly → ~100 M daily (50% DAU/MAU ratio)
-- 20 timeline fetches per DAU per day = 2 B deliveries/day
-- QPS = 2e9 / 86_400 ≈ 23 K avg, ~70 K peak (3x multiplier)
+**Chasing false precision.** If both a 50 QPS and 500 QPS estimate lead to "one database with a read replica is fine," stop refining and move on — the number stopped mattering once it stopped changing the decision.
 
-This roughly matches what Twitter publicly discussed in their "frozen dessert" timeline architecture talk from 2012 — fanout-on-write for celebrities, fanout-on-read for normal users. The estimation exercise is useful because it grounds the abstract numbers in a real public company. Source: Twitter IPO S-1, 2013; Raffi Krikorian, "Timelines @ Scale," QCon 2012.
+## Real-World Systems
 
-### 3. WhatsApp's "Two Dozen Engineers, 7 Trillion Messages"
+Google's Site Reliability Engineering practice, documented in the public SRE book, popularized treating availability as an explicit **error budget** — the inverse of an SLO — that teams spend on risk rather than treating every nine as a moral obligation. Knowing 99.9% buys roughly 43 minutes a month is this lesson's downtime math, applied to a real ship-or-wait decision.
 
-WhatsApp reportedly handled 7 trillion messages per year with ~50 engineers at the time of the Facebook acquisition (2014). That is ~220 K messages per second on average, peak around 11 M messages per second during New Year's Eve. Their trick was FreeBSD + Erlang + a custom message routing system that pushed everything to in-memory queues with eventual persistence to disk. The estimation lesson: a workload that looks impossible can be handled by a tiny team if the architecture is radically simple and the constants (messages/second, latency budget) are honestly accounted for. Source: WhatsApp engineering blog posts, 2012-2014; Anton Lavrik, "WhatsApp: 1 Million Tcp Connections," 2012.
+Discord has written publicly about the evolution of their message storage — MongoDB to Cassandra to ScyllaDB as volume grew past the billions — driven by the same storage-growth math above, just at a larger scale and over years, not one estimate.
 
-### 4. Cloudflare's Edge Bandwidth Math
-
-Cloudflare's 2020 transparency report disclosed roughly 15-20% of all HTTP traffic on the internet flowing through their network. With ~400 Tbps of edge capacity at the time, they could quantify the cost of a single DDoS attack in TBs per second. The estimation story: when you operate at internet scale, your capacity planning is "capacity of the entire internet minus what we already sell." Source: Cloudflare transparency reports and quarterly shareholder letters.
-
-### 5. Uber's "Schemaless" Datastore Estimation
-
-Uber's Schemaless (built on top of MySQL with sharding) was reported (in their 2014 engineering blog) to be storing tens of TB per shard and serving hundreds of thousands of QPS. The estimation lesson is that sharding brings operational complexity that pays off only at this scale, and that even at Uber's growth, the storage layer was MySQL — not a fancy NewSQL engine. Source: Uber Engineering, "The Architecture of Schemaless," 2014; "Project Mezzanine: Rebuilding Uber's Largest Data Infrastructure for Scale," 2019.
-
----
-
-## Common Pitfalls & Failure Modes
-
-### Pitfall 1: Confusing MAU with DAU with Concurrent Users
-
-Most consumer products have:
-- MAU ≈ 30-50% of total registered users
-- DAU ≈ 20-30% of MAU (so ~10% of registered)
-- CCU (concurrent users) ≈ 5-10% of DAU at any given second
-
-If you anchor on MAU for QPS, your answer will be off by an order of magnitude. If you anchor on CCU, your answer will be off by 10x in the other direction. State which one you mean explicitly.
-
-### Pitfall 2: Forgetting Peak vs Average
-
-Average QPS is the answer to "what does the system do all day." Peak QPS is the answer to "what must the system survive." The ratio is usually 2x for consumer social, 5-10x for live-event workloads (sports, elections, breaking news), and 10-100x for batch or scheduled workloads (end-of-day payroll, midnight backups). Capacity planning that uses only the average will melt under the first traffic spike.
-
-### Pitfall 3: Ignoring Replication and Index Overhead
-
-Raw data is a small fraction of total storage. Replication (2-3x), secondary indexes (1.3-2x), write-ahead logs and binlogs (10-30%), backups (depends on retention), and operational overhead (typically 30%) all stack. The easy mistake is "we need 10 TB" turning into "we need 30 TB" surprises at procurement time.
-
-### Pitfall 4: Treating Bandwidth as Symmetric
-
-Most cloud egress is charged; ingress is usually free. So bandwidth planning must distinguish ingress from egress, and bytes-per-second from bytes-per-day (because some charging is per-second-burst). A system that uploads 1 GB/day but also serves 100 GB/day has very different network cost implications.
-
-### Pitfall 5: Estimating with the Wrong Time Window
-
-"3.2 PB/day" looks like an exotic number. "37 GB/s" is what your network engineer needs to know. Both are correct, but only the second is actionable. Converting between time windows (per second, per minute, per hour, per day) is the single most common estimation step. Forget it and the answer is wrong by 86,400x.
-
-### Pitfall 6: Choosing the Wrong Constants
-
-The latency numbers table has specific values on specific hardware. Quoting "L1 cache reference = 0.5 ns" as gospel in 2026 is technically outdated. The right approach is to anchor on the *gap* between tiers — L1 vs main memory is ~200x regardless of the absolute numbers. Interviewers usually accept order-of-magnitude reasoning; they do not accept missing a factor of 10.
-
----
+Instagram's early engineering writing on sharding and ID generation publicly documents a team hitting the limits of a single Postgres instance once photo volume outgrew a simple auto-increment key. Dropbox's writing on their "Magic Pocket" infrastructure describes a similar threshold at larger scale: building custom exabyte storage after outgrowing general-purpose cloud object storage — the gap between "fits on S3" and "needs a purpose-built layer" that a careful estimate is meant to surface early.
 
 ## Interview Q&A
 
-### Q1: "How many requests per second does Twitter see?"
+**Q: Why does the interviewer care about numbers that are going to be wrong anyway?**
+The point isn't precision — it's whether you reason from a stated assumption to an order-of-magnitude conclusion that shapes your architecture. They watch your method, not your third significant figure.
 
-**Answer sketch:** Anchor on MAU. ~300 M MAU. ~50% DAU = 150 M. Each DAU does ~5 reads (timeline fetches) and ~0.5 writes (tweets, likes, retweets) per day. So write QPS = 150 M × 0.5 / 86_400 ≈ 870 avg, ~2 K peak. Read QPS is dominated by timeline fanout — far larger, but the calculation is "DAU × timelines fetched per day." Always state assumptions out loud and round.
+**Q: How do you pick a peak factor with no historical data?**
+Anchor it to the pattern: diurnal-only B2B products see roughly 2-3x swings; consumer social 3-5x; event-driven or flash-sale traffic 10x or more. State the category you're assuming.
 
-### Q2: "How much storage does a photo-sharing service need for 100 M users?"
+**Q: What's the difference between estimating for an interview and for a real launch?**
+An interview wants a defensible, fast order of magnitude. A real launch wants historical analogs, load testing, and a plan for the estimate being wrong in either direction.
 
-**Answer sketch:** State retention (5 years?), photos per user (50?), average size (300 KB?). Then: `100 M × 50 × 300 KB = 1.5 PB raw`. With 2x replication, 3 PB. After compression (assume 30%): ~2 PB. Present a range: "1.5 PB raw to 3 PB replicated, depending on retention." End with the operational implication: "this needs object storage, not a single database."
+**Q: How do you estimate storage for wildly different record sizes (text vs. video)?**
+Split by content type rather than averaging — a blended "average" gets dominated by whichever type is least representative, producing a misleading total.
 
-### Q3: "If we 10x the DAU overnight, what changes?"
+**Q: How do the nines relate to the architecture you'd propose?**
+99.9% is achievable single-region with multi-AZ and good hygiene. 99.99%+ typically needs multi-region active-active or active-passive, since routine maintenance alone can eat the whole budget.
 
-**Answer sketch:** Identify the bottleneck. For most products it is the database (write QPS scales linearly; read replicas help only if the cache absorbs the extra). For read-heavy products it is the CDN or the egress bill. For write-heavy products it is the message queue or the sharded database. Always end with "and the monitoring resolution becomes useless because the dashboards were sized for 1x traffic."
+**Q: What's a good way to sanity-check a storage estimate that seems too large?**
+Compare it to a known public reference point — if it implies more storage than a known hyperscale service, revisit an assumption: retention window, record size, or a multiplier applied twice.
 
-### Q4: "What does 'five nines' actually mean in operational terms?"
+## Glossary
 
-**Answer sketch:** 99.999% uptime = 5.26 minutes of downtime per year. That is the *total* allowed budget across all dependencies. So if you run on three services each with 99.9% SLA, your composite is ~99.7%, not 99.999%. The interview lesson: SLA numbers compose multiplicatively for dependencies. State the composition out loud.
-
-### Q5: "Convert 3.2 PB/day into something my networking team can use."
-
-**Answer sketch:** `3.2 × 10^15 bytes / 86_400 s = 37 GB/s`. For wire sizing: `37 × 8 = 296 Gbps`. So roughly three 100 GbE links, or one 400 GbE link, sustained 24/7. This is what tells you whether your design is feasible on your existing network.
-
-### Q6: "Your disk does 200 IOPS. How many requests per second can a database on it serve?"
-
-**Answer sketch:** If every request needs a disk read, 200 QPS. If the working set fits in cache and only 1% of requests hit disk, 20,000 QPS. So the answer depends entirely on cache hit rate. This is why "database QPS" without "cache hit rate" is a meaningless number in interviews.
-
-### Q7: "How many web servers do I need for 50 K peak QPS?"
-
-**Answer sketch:** A single modern web server (NGINX on a 4-core box) handles ~5-10 K QPS for typical JSON responses. So 50 K peak / 7 K per node ≈ 7 nodes. Always add headroom: 2x for rolling deploys and spikes → 14 nodes minimum. Always state the per-node QPS assumption.
-
----
-
-## Key Terms / Glossary
-
-| Term | What people say | What it actually means |
+| Term | Common misconception | Precise definition |
 |---|---|---|
-| QPS | "Queries per second." | The number of requests a system handles per second. Distinct from RPS (same thing, different name) and distinct from concurrent connections. Always state whether you mean average or peak. |
-| DAU | "Daily active users." | Unique users who performed a qualifying action in a 24-hour window. Definition varies — a logged-in page view? A specific API call? Always pin down which. |
-| MAU | "Monthly active users." | Unique users in a 30-day window. Roughly 2-5x DAU for healthy consumer products. |
-| QPS / RPS / TPS | "The same thing." | They overlap but have nuance: QPS often refers to queries (reads + writes), RPS to HTTP requests, TPS to database transactions. Pin down which one you mean. |
-| p99 / p50 / p95 | "Percentile latency." | p50 is the median — half the requests are faster. p99 is the long-tail tail: 1 in 100 requests is slower. p99.9 is the worst tail. Always specify which percentile you mean. |
-| SLA | "Service Level Agreement." | A contractual uptime commitment. Major clouds promise 99.9% (8.77 hours/year) for a single instance, 99.99% for multi-AZ services. SLAs compose multiplicatively for dependencies. |
-| SLO | "Service Level Objective." | An internal target, often stricter than the SLA. Lets you catch problems before they breach the SLA. |
-| Replication factor | "How many copies." | The number of physical copies of each piece of data. RF=3 is the default for most production systems. RF=1 is a single point of failure. |
-| Bandwidth | "How fast the pipe is." | The capacity of a network link, measured in bits per second. Distinct from throughput (how much is actually flowing) and latency (how long any individual byte takes). |
-| Working set | "Hot data." | The subset of data that accounts for the vast majority of accesses — typically 1-10% of total data. Determines how much cache you need. |
-| Cardinality | "How many distinct values." | The number of unique values in a column or key. High-cardinality columns are poor choices for indexes that fit in memory; low-cardinality columns (status, country) make good partition keys. |
-| Fanout | "Distribute to many." | The cost of delivering one piece of content to N recipients. Fanout-on-write (push) costs at write time; fanout-on-read (pull) costs at read time. Choice depends on read:write ratio. |
-| Hot key / hotspot | "A key that gets all the traffic." | A single key or shard that receives a disproportionate share of traffic, defeating the benefits of sharding or partitioning. Requires explicit mitigation (dedicated shard, caching, async aggregation). |
+| QPS | A single fixed number describing a system | Queries per second at a given moment; meaningless without stating average vs. peak and the window measured |
+| Peak-to-average ratio | Always roughly 2x for any system | Ratio of busiest sustained interval to the mean; ~2x for steady B2B traffic, 10x+ for event-driven spikes |
+| p99 latency | The "worst-case" latency | Latency below which 99% of requests complete; the worst 1% can be far higher, hence p99.9 is often tracked separately |
+| Nines (availability) | A vague marketing term | A specific uptime percentage with a corresponding, calculable maximum downtime budget |
+| Fan-out | Only relevant to messaging apps | One write triggering multiple downstream reads/deliveries — notifications, chat, feeds, and pub/sub alike |
+| Sharding | The same thing as replication | Splitting data across nodes by key so each holds a subset, vs. replication, which copies the same data everywhere |
+| Read replica | A backup copy that's rarely used | A live, continuously-updated copy serving reads and offloading the primary — not just for disaster recovery |
+| Cache hit ratio | A number to always maximize toward 100% | Fraction of reads served from cache; near-100% can also mean the cache is stale or too permissive |
+| IOPS | The same measurement as throughput (MB/s) | Discrete I/O operations per second — can bottleneck a system even when throughput looks fine |
+| Erasure coding | The same as full replication | Redundancy from parity fragments, near 3x replication's durability at roughly 1.4-1.5x overhead |
+| Replication factor | Always 3 by convention | Copies kept for durability and availability, chosen from durability, read-scaling, and cost needs — not a fixed default |
 
----
+## Further Reading
 
-## Learning Objectives Achievement
-
-This section emphasizes that the estimation process itself demonstrates problem-solving ability to interviewers—arriving at precise answers matters less than showing methodical reasoning and clear assumptions.
-
-The single most common interview mistake in this section is treating the answer as the goal. It is not. The answer is downstream of:
-- A clear statement of assumptions (DAU, retention, payload, peak multiplier)
-- A consistent set of constants (QPS calculation, storage per entity)
-- An explicit conversion between time windows (per second, per day)
-- A sanity check on the magnitude (does this number make sense?)
-
-If your interview answer walks through those four steps clearly, the precision of the final number is irrelevant. If your answer jumps to "I think it is 5 K QPS" without the chain of reasoning, even an exact number will not save you.
+- [Google SRE Book — Service Level Objectives](https://sre.google/sre-book/service-level-objectives/) — the canonical public treatment of error budgets and how availability targets translate into operational decisions.
+- [Discord Engineering: How Discord Stores Billions of Messages](https://discord.com/blog/how-discord-stores-billions-of-messages) — a real, publicly documented case of a storage estimate being outgrown and re-architected as scale increased.
+- [Instagram Engineering: Sharding & IDs at Instagram](https://instagram-engineering.com/sharding-ids-at-instagram-1cf5a71e5a5c) — a public account of hitting the limits of a single-database design at photo-sharing scale.
+- [Dropbox Tech Blog: Inside the Magic Pocket](https://dropbox.tech/infrastructure/magic-pocket-infrastructure) — a case study in the gap between general-purpose object storage and purpose-built exabyte-scale infrastructure.
+- [Interactive "Latency Numbers Every Programmer Should Know"](https://colin-scott.github.io/personal_website/research/interactive_latency.html) — a visualization of the memory/disk/network latency ratios referenced in this lesson's latency table.
+- [AWS Well-Architected Framework — Performance Efficiency Pillar](https://docs.aws.amazon.com/wellarchitected/latest/performance-efficiency-pillar/welcome.html) — official guidance on translating estimated load into concrete infrastructure choices.

@@ -1,232 +1,275 @@
 # Design Google Drive
 
-## Overview
+## The Problem
 
-The task is to design a file storage and synchronization service like Google Drive or Dropbox. Files can be accessed on any device, automatically synced across a user's devices, and (in the full chapter) shared between users. The design emphasizes resumable uploads, low latency, data integrity, and cost efficiency at massive scale.
+You're asked to design a cloud file storage and sync service: something like Google Drive, Dropbox, or OneDrive. A user drags a folder into a desktop client, and within seconds that folder — and every file inside it — shows up on their phone, their laptop at the office, and in a browser tab their coworker just opened after being invited to collaborate. Delete a file on one device and it disappears everywhere. Edit a spreadsheet offline on a flight and the change merges in cleanly once you land. Roll back to last Tuesday's version of a document without losing today's edits from someone else.
 
----
+This is a staple interview topic because it isn't really one problem — it's four problems wearing a single UI. A *storage* problem (exabytes of binary blobs, stored durably and cheaply). A *sync* problem (propagate changes to multiple, sometimes offline, clients with minimal latency and bandwidth). A *consistency* problem (many writers touching the same file, sometimes concurrently, sometimes disconnected). And a *metadata* problem (folder hierarchies, permissions, and version history must stay correct even though the bytes they describe live in a separate tier). None of these is solvable with a single database and a file server; the skill being tested is whether you can decompose the problem instead of reaching for "S3 plus a database" and calling it done.
 
-## Step 1: Requirements & Scope
+It's also a good vehicle for showing you understand blocks vs. files, content-addressing, eventual consistency, and long-lived client connections — concepts that show up constantly in infrastructure work far outside file sync.
 
-### Functional Requirements
+## Requirements and Scope
 
-**Core:**
-- Users can upload files from any of their devices
-- Users can download their files to any of their devices
-- Files automatically sync between a user's devices
-- Basic file operations: rename, move, delete
-- File versioning and recovery (version history)
-- File sharing with permissions and shareable links (covered in full chapter)
-- Notifications when files change
+### Functional requirements
 
-**Out of scope (in the condensed treatment):**
-- File sharing between users
-- File organization
-- Real-time collaborative editing (i.e., Google Docs)
+- Users can upload and download files and folders, including nested folder hierarchies.
+- Changes on one device (create, edit, move, rename, delete) propagate to all of a user's other signed-in devices.
+- The system keeps a version history per file and lets a user restore an older version.
+- Users can share a file or folder with another user or a public link, with read-only or read-write permission.
+- Clients can work offline; edits queue locally and reconcile when connectivity returns.
+- Basic search over file names (and, as a stretch, file contents) within a user's own files.
 
-### Non-Functional Requirements
+### Out of scope (state this explicitly in an interview)
 
-- Prioritize **availability over consistency** for synchronization operations
-- Low-latency uploads and downloads
-- Support large files (the chapter caps around 50 GB; some treatments use 5-10 GB)
-- Uploads should be **resumable**
-- Reliability and data integrity (no data loss / corruption)
-- High availability (target ~99.99% uptime) and high durability (target ~eleven nines)
-- Horizontal scalability for billions of objects; cost efficiency at petabyte/exabyte scale
+- Real-time co-editing inside a single document (that's closer to the "design Google Docs" problem — operational transforms / CRDTs over a shared text buffer — and deserves its own design).
+- Full-text search ranking and content indexing pipelines.
+- Billing/quota enforcement details beyond "each account has a storage cap."
 
-### Back-of-Envelope Estimation
+### Nonfunctional requirements
 
-Representative assumptions:
-- ~50 million daily active users (from a 500M user base, ~10% DAU)
-- Average storage per user ~5-10 GB
-- ~1,000 files per user
+- **Durability** first: losing a user's file is worse than a slow upload. Target 99.999999999% (11 nines) annual durability per block, the order of magnitude object stores like S3 advertise.
+- **Availability**: 99.95% for the control plane (metadata, sharing, listing); brief content unavailability is more tolerable than wrong metadata.
+- **Low sync latency**: a change on device A should be visible on device B within a couple of seconds under normal conditions.
+- **Bandwidth efficiency**: editing three sentences in a 40 MB document should not re-upload 40 MB.
+- **Scale target**: 150 million registered accounts, 25 million monthly active devices, average 900 files/account, average file size 2.5 MB (skewed toward small documents/photos, long tail of large video files).
 
-Derived figures:
-- Total logical storage on the order of exabytes (e.g., 2.5 EB), growing with replication and shrinking with deduplication
-- ~3x replication offset by ~40% deduplication
-- Metadata operations on the order of tens of thousands of QPS (e.g., ~60,000 QPS)
-- File operations on the order of thousands of ops/sec
+### Scoping questions worth asking the interviewer
 
----
+- Is this consumer-facing (personal accounts) or an enterprise product with org-wide admin controls and audit logs?
+- Do we need to support arbitrarily large files (multi-GB video) or can we cap at, say, 10 GB per file?
+- Is real-time co-editing inside a single document in scope, or just "last write wins" file-level sync?
+- Do shared links need expiration and granular ACLs (view/comment/edit), or is a single "shared with these users" flag enough?
+- Is client-side (end-to-end) encryption a requirement, or is server-side encryption at rest sufficient?
 
-## Step 2: High-Level Design
+## Back-of-the-Envelope
 
-### The API
+**Worked example — storage footprint.**
 
-- `POST /files` → upload files (returns pre-signed URLs rather than uploading through the API server)
-- `GET /files` → list files
-- `GET /files/{fileID}` → download a file (provides a pre-signed download URL)
-- `GET /files/revisions?since={timestamp}` → list changes to all files since a timestamp
+- 150,000,000 accounts × 900 files/account = 135,000,000,000 files total.
+- 135,000,000,000 × 2.5 MB average ≈ 337.5 petabytes of *logical* data.
+- Version history and replication multiply this. Assume 4 retained versions per file on average and 3-way replication: 337.5 PB × 4 × 3 ≈ 4.05 exabytes of raw disk.
+- That's why real systems lean hard on deduplication (many "versions," and even "different" files across users, are bit-identical blocks) and erasure coding for older data — both covered below.
 
-### Moving Away From a Single-Server Setup
+**Worked example — request rate.**
+25 million monthly active devices, 40% daily active (10 million), each performing ~20 sync-relevant ops/day (edits, new files, deletes, metadata checks):
 
-- Begin with a simple single-server setup, then scale out.
-- Upload files **directly to blob storage** using **pre-signed URLs**, rather than routing file bytes through the API server.
-- `POST /files` provides pre-signed URLs the client uses to upload to blob storage.
-- On upload, metadata (file name, type, size, owner, blob storage key) is inserted into a database.
-- Pre-signed URLs are generated on demand for both uploads and downloads.
-- `GET /files/{fileID}` returns the pre-signed URL so clients download directly from blob storage.
-- Make the API server **stateless** and scale it horizontally behind a **load balancer**.
+- 10,000,000 × 20 = 200,000,000 ops/day ≈ 2,315 ops/sec average.
+- Traffic is bursty (morning/evening spikes); at an 8x peak-to-average ratio: ~18,500 ops/sec peak on the metadata/API tier.
+- Most ops are metadata reads, not content transfers. If 15% touch file bytes: 18,500 × 0.15 ≈ 2,775 content-transfer ops/sec at peak.
 
-### High-Level Architecture Components
+**Worked example — bandwidth.**
+At 2,775 content ops/sec, each moving one changed 256 KB block (not a whole file, thanks to chunking):
 
-| Component | Responsibility |
-|-----------|-----------------|
-| Load Balancer | Routes and distributes traffic across stateless API servers |
-| API Gateway / API Servers | Authentication, authorization, rate limiting, request routing |
-| Metadata Service (formerly "API Servers") | File info, hierarchy, permissions, version links, chunk/block mappings |
-| Storage Service / Block Servers (formerly "Block Servers") | Chunk transfer, hashing, delta sync, resumable/parallel streaming |
-| Chunk Storage (Object/Blob Store) | Distributed block storage with replication / erasure coding |
-| Metadata Database | Relational DB (e.g., Postgres) for file/block metadata; strong consistency |
-| Sync Service | Change logs, device coordination, offline queue management |
-| Notification Engine | Real-time updates via push/polling hybrid |
-| Access Control Service | Permission enforcement, ACL evaluation |
-| CDN | Global content distribution for downloads |
-| Offline Backup Queue | Holds changes for offline clients until reconnect |
+- 2,775 × 256 KB ≈ 694 MB/sec ≈ 5.5 Gbps sustained at peak, before CDN caching for downloads.
+- Compare to re-uploading whole 2.5 MB files on every edit: roughly 10x the bandwidth, ~55 Gbps. That tenfold gap is the entire argument for block-level, delta-only sync.
 
-### Syncing
+**Metadata store sizing.** Each file's row (id, owner, path, size, version pointer, permissions) costs roughly 1 KB with indexing overhead. 135 billion files × 1 KB ≈ 135 TB — small enough for a well-sharded relational or KV store, a useful contrast to the exabyte-scale blob tier.
 
-- When a user updates a file, the file is uploaded to blob storage and its metadata (`updated_at`, etc.) is updated in the database.
-- Other devices **poll for changes** via `GET /files/revisions?since={timestamp}`, which lists files that have been updated and need to be re-downloaded.
-- Fetching updated contents can be **eager or lazy** depending on need.
-- As clients grow, continuous polling becomes expensive and adds latency. Alternatives: **long polling, Server-Sent Events (SSE), WebSockets, or push notifications** to notify clients when revisions occur.
+## High-Level Architecture
 
-### Conflicts
+The system splits into a **control plane** (small, structured, consistency-sensitive: ownership, permissions, current version) and a **data plane** (huge, unstructured, throughput-sensitive: the actual bytes). Keeping these physically separate — different services, storage engines, and scaling knobs — is the single most important architectural decision here.
 
-Conflicts arise when two clients/users update the same file concurrently. Resolution strategies:
-1. First write wins
-2. Last write wins
-3. Create copies/variants when conflicts arise (e.g., "filename (conflicted copy)")
-4. Automatic merging with CRDTs
+```mermaid
+flowchart TD
+    C["Client (desktop/mobile/web)"] --> LB["API gateway / load balancer"]
+    LB --> META["Metadata service"]
+    LB --> BLOCK["Block service"]
+    META --> MDB["Metadata DB (sharded relational store)"]
+    BLOCK --> CACHE["Hot block cache"]
+    BLOCK --> BLOB["Blob storage (block store, erasure coded)"]
+    META --> NOTIFY["Notification service"]
+    NOTIFY --> C
+    BLOCK --> COLD["Cold storage tier"]
+    META --> SEARCH["Search index"]
+```
 
-Given strict data-integrity requirements (avoid data loss from overwrites), prefer **option 3 or 4**.
+**Client** — watches the local filesystem, chunks changed files into blocks, and talks to two backend surfaces: the metadata service ("what changed, where does it live") and the block service ("give me/take these bytes").
 
----
+**API gateway** — terminates TLS, authenticates requests, rate-limits, and routes to the right internal service.
 
-## Step 3: Design Deep Dive
+**Metadata service** — owns the file/folder tree, version pointers, and permissions. Backed by a relational store sharded by account ID, since almost every query is scoped to one account. System of record for "what exists," not "what the bytes are."
 
-### Block Servers & Delta Sync
+**Block service** — handles chunking coordination, dedup lookup, and reads/writes to the blob store. It operates at block granularity, which is what makes delta sync possible.
 
-**Problem:** If only a single line in a file changes, uploading/downloading the entire file is wasteful.
+**Blob storage** — the byte store, addressed by content hash rather than file path — the key that enables cross-file and cross-user deduplication.
 
-**Solution — chunking + delta sync:**
-- Split the file into small **blocks (chunks)**, typically ~4-8 MB each.
-- **Hash each block** (e.g., SHA-256) so clients and servers can quickly determine which blocks changed.
-- **Delta sync** transfers only the modified blocks, not the whole file.
-- Files are represented as **ordered lists of block hashes**, allowing the system to determine which blocks changed, which already exist, and how to reconstruct the file.
-- The **metadata database maps files to their constituent blocks**; the blocks live in blob storage.
+**Notification service** — holds long-lived connections to online clients and pushes a bare "something changed, go check" signal, never the payload itself, keeping this tier lightweight.
 
-**Block Servers are responsible for:**
-- Chunking files into small blocks
-- Managing block hash metadata
-- Identifying changed blocks during synchronization
-- Maintaining file → block mapping metadata
-- Deduplication, encryption, compression, etc.
+**Cold storage tier** — older versions and rarely-accessed blocks migrate here on a schedule, trading retrieval latency for a large per-GB cost reduction.
 
-**Client flow:** Instead of one pre-signed URL for the whole file, clients receive metadata describing the file's blocks plus pre-signed URLs for each required block. The client downloads blocks directly from blob storage and reassembles locally. Before upload, clients compute block hashes locally — if a block already exists in storage it is skipped; only new/modified blocks are uploaded.
+**Search index** — indexes file names (and optionally extracted text) so listing/searching doesn't hit the metadata store's transactional path.
 
-**Replication options for blocks:**
-- Synchronous: write to multiple locations before ACK (strong durability, higher latency)
-- Asynchronous: ACK immediately, propagate in background (better performance)
-- Erasure coding: split into fragments + parity (less overhead than 3x replication)
+Edit flow: the client chunks a changed file, asks the block service which chunks are new, uploads only those, then calls the metadata service to atomically point the file's current version at the new block list. The metadata service fans a change event out through the notification service to the user's other online devices, each of which pulls the updated block list and downloads whatever it's missing.
 
-### Metadata Database
+## Deep Dives
 
-File contents are in blob storage; metadata is in a relational DB (e.g., Postgres). Metadata may include:
-- File name, File ID, File size
-- Owner, Path / location
-- `created_at`, `updated_at` timestamps
-- Version number
-- Block hashes (or references to constituent blocks)
-- Access control lists, sharing configuration, soft-delete flags
+### Chunking, content-addressed blocks, and delta sync
 
-This lets the system list files and identify block deltas **without querying blob storage**.
+The single decision that separates "toy file uploader" from "real sync engine" is storing files as an ordered list of content-addressed blocks instead of as opaque whole-file blobs.
 
-**Consistency:** Metadata demands **strong consistency** (a rename or permission change must appear immediately everywhere → ACID guarantees). Chunks and search indexes can be eventually consistent.
+Each file is split into blocks — either fixed-size (say, 4 MB) or, better, using **content-defined chunking (CDC)**, where a rolling hash (a Rabin fingerprint is the classic choice) picks chunk boundaries from local content rather than fixed byte offsets. This matters because inserting one byte at the start of a file shifts every subsequent fixed-size boundary and makes every block "new," while CDC re-syncs its boundaries within a window so only the chunks actually touched by the edit change. Each block is hashed (SHA-256 is standard) and that hash becomes its address in blob storage — identical bytes, from any file or user, land on the same block, which is the mechanism dedup rides on.
 
-**Indexing strategies:** secondary indexes on filenames (search), timestamps (sorting), owner fields (permission queries), materialized paths (fast folder lookups without traversal).
+A file's metadata record is then just an ordered list of block hashes plus a size and a MIME type. "Downloading a file" means resolving that list and pulling any blocks the client doesn't already have cached locally; "uploading an edit" means diffing the new block list against the old one and pushing only the blocks that changed.
 
-**Sharding approaches:**
-- User-based: all of a user's files on the same shard (fewer cross-shard ops)
-- File-based: distributes load evenly (handles hot users)
+```mermaid
+flowchart LR
+    A["Original file: blocks 1-2-3-4"] --> B["Edited paragraph in block 3"]
+    B --> C["New block list: 1-2-3'-4"]
+    C --> D{"Which blocks changed?"}
+    D -->|"1, 2, 4 unchanged"| E["Skip — already in blob store"]
+    D -->|"3' is new content"| F["Upload only block 3'"]
+```
 
-**Caching layers:** client-side (recently accessed metadata), edge/CDN (popular files), backend in-memory (hot folder structures and permissions).
+**Worked example — delta sync savings.** Take a 20 MB slide deck split into 4 MB blocks (5 blocks total). A user edits one slide's text, touching only one block. Whole-file re-upload: 20 MB. Delta sync: 4 MB plus a few hundred bytes for the new block list — an 80% reduction on this single edit. It compounds: a document edited 50 times over its life re-uploads ~200 MB total under delta sync versus ~1,000 MB under naive whole-file replace. The smaller the edit relative to file size, the bigger the gap — a rename or move touches zero content blocks and approaches a 100% reduction.
 
-### Large File Uploads
+### Metadata store: files, blocks, versions, permissions
 
-- Files are uploaded in chunks.
-- If an upload is interrupted, the client retries only the **missing chunks** rather than restarting the whole transfer (resumable uploads).
-- Chunks can be uploaded in parallel.
+The metadata service needs a schema that cleanly separates "what a file is" from "what bytes it currently points to," because those two things change at very different rates and need very different consistency guarantees.
 
-### Notification Service
+```sql
+-- simplified schema sketch
+files(file_id, owner_id, parent_folder_id, name, is_deleted, created_at)
+versions(version_id, file_id, block_list_id, size_bytes, created_at, created_by_device)
+block_lists(block_list_id, ordered_block_hashes)
+blocks(block_hash, size_bytes, storage_tier, ref_count)
+permissions(file_id, principal_id, role, granted_at)  -- role: owner|editor|viewer
+```
 
-- Notifies clients when file revisions occur so they re-sync.
-- Implemented with **long polling** (the chapter's choice) — clients hold a connection open until a change or timeout; alternatives are WebSockets/SSE/push.
-- Long polling fits because changes are not extremely frequent per client and connections need not be bidirectional/persistent.
+`files` rarely changes shape (rename, move, delete-flag). `versions` is append-only — a new row per saved version, never mutated, which makes "restore version 7" a cheap pointer flip rather than a data-copy. `blocks.ref_count` is what makes dedup and garbage collection possible: increment on new reference, decrement on prune, physically delete only at zero.
 
-### Reliability & Data Integrity
+Consistency needs differ sharply by table. **Permissions must be strongly consistent** — a revoked share should never be honored a few seconds late, which argues for reading permission checks from the primary shard, not a replica. **The current-version pointer must update atomically** — one transaction inserts the new `versions` row and flips `files.current_version_id` together, so no reader ever observes a file pointing at a half-written version. **Everything else — listings, size totals, history display — is fine as eventually consistent replica reads**, because a stale folder listing is invisible to the user, while a wrong permission or a torn version pointer is a correctness bug.
 
-To prevent data loss:
-- Replicate file blocks in blob storage across multiple availability zones / data centers
-- Replicate and routinely back up the metadata database
-- Use hashes/checksums to detect corrupted blocks
-- Retain previous file versions to recover from accidental deletion, corruption, and sync conflicts
+### Real-time sync and the notification service
 
-### Save Storage Space / Cost Savings
+Clients need to learn about changes quickly without every device polling the metadata service every second — that's 25 million devices hammering your API tier for no reason most of the time. The standard answer is a lightweight **notification/pubsub tier** that holds a connection per online client and pushes a bare "something changed, go check" signal, never the payload.
 
-- Routinely **deduplicate blocks** (identical chunks across users/files stored once)
-- Set **per-user storage limits**
-- Move infrequently accessed contents to **cold storage** classes (e.g., S3 Glacier)
-- **Expire and delete old file versions** (and cap version count)
-- Compression for compressible types; tiered (hot/cold) storage
+**Long polling vs. WebSockets**: long polling (client opens a request, server holds it open until an event or timeout, client immediately reopens) is the pragmatic default here because change notifications are low-frequency and mostly server-to-client, it survives corporate proxies that mangle raw WebSocket upgrades, and it degrades gracefully — a dropped connection just delays the next poll, no connection-state machine to recover. A persistent WebSocket or gRPC stream is lower-latency and worth it for true sub-second or bidirectional needs, but its connection-management overhead (heartbeats, reconnect/backoff, sticky load-balancing) isn't justified by a "shows up within a couple seconds" requirement.
 
-### Versioning Strategy
+```mermaid
+sequenceDiagram
+    participant A as Device A
+    participant M as Metadata service
+    participant N as Notification service
+    participant B as Device B
 
-| Approach | Storage efficiency | Restore speed | Complexity |
-|----------|--------------------|---------------|------------|
-| Full snapshots | Lower | Fast (direct) | Simple |
-| Differential | Higher | Slower (chain) | Complex |
-| Hybrid | Moderate | Moderate | Moderate |
+    A->>M: Commit new version (block list, file id)
+    M->>M: Atomically update current_version_id
+    M->>N: Publish change event (file id, account id)
+    B->>N: Long-poll request (waiting for events)
+    N-->>B: Event: file id changed
+    B->>M: Fetch updated metadata for file id
+    M-->>B: New block list
+    B->>B: Download missing blocks, apply locally
+```
 
-Updates create new versions (immutable storage model); old data persists unchanged, which simplifies consistency and enables efficient caching.
+The notification service only needs to be reliable enough that a missed event gets corrected on the next reconnect — every client, on re-establishing its long-poll connection, also runs a delta sync against a "changes since cursor X" endpoint, so a dropped notification is a latency blip, not a correctness bug. The push channel is a *hint to look sooner*; the pull-based reconciliation is the actual source of truth.
 
----
+### Conflicts, deduplication, and offline edits
 
-## Failure Handling
+Three related problems live here: what happens when two devices edit the same file before either has seen the other's change, how you avoid storing the same bytes twice, and how a client behaves while disconnected.
 
-| Failure | Handling Strategy |
-|---------|-------------------|
-| Load balancer failure | Secondary LB becomes active; heartbeat monitoring between LBs |
-| Block/Storage server failure | Other servers pick up unfinished/pending work; blocks replicated |
-| Cloud/blob storage failure | Multi-region replication; serve from another region |
-| API server failure | Stateless — load balancer reroutes to healthy servers |
-| Metadata DB failure | Promote a replica to primary; restore from backups; replicas serve reads |
-| Notification service failure | Reconnect on recovery; clients resume polling for revisions |
-| Offline backup queue failure | Queue replicated; consumers re-subscribe to a backup queue |
+**Conflict resolution.** When device A and device B both save changes starting from the same base version, the metadata service detects it at commit time (the incoming commit's "based on version" doesn't match current). Two policies are common: **last-writer-wins**, where the later commit becomes current and the earlier one is discarded — simple, fine when losing a small edit is an acceptable, rare cost; or **keep-both-versions**, where the losing commit is saved as a separate file (`report (conflicted copy from Device A, 2026-07-15).docx`) so nothing is silently dropped, at the cost of a mess the user must resolve manually. Most products default to keep-both for documents and last-writer-wins for low-stakes metadata like folder location.
 
----
+```mermaid
+flowchart TD
+    A["Two commits arrive for same file, same base version"] --> B{"Conflict policy"}
+    B -->|"Last-writer-wins"| C["Keep later commit; discard earlier"]
+    B -->|"Keep both"| D["Keep later commit as current"]
+    D --> E["Save earlier commit as new file: conflicted copy"]
+```
 
-## Step 4: Wrap Up
+**Deduplication.** Because blocks are content-addressed, the block service can check `blocks.ref_count` before accepting an upload and simply increment it instead of transferring bytes at all if the block already exists anywhere. **Worked example:** a company-wide onboarding PDF shared by 4,000 employees, each 3 MB, stored naively costs 4,000 × 3 MB ≈ 12 GB. With content-addressed dedup, its blocks are stored exactly once (plus a few KB of per-reference metadata) — roughly 3 MB total, a reduction of over 99.9%. Real workloads see smaller but still large gains, since most "different" files share long common byte runs.
 
-### Final High-Level Design
+**Offline edits.** A disconnected client keeps writing locally as normal and appends every change to a durable local **pending-operations queue** (create/edit/move/delete, each tagged with its base version). On reconnect, it replays the queue against the metadata service in order; each operation either applies cleanly or triggers the conflict path above if the server-side version has moved on. This queue must survive app restarts — losing it means silently losing offline edits, a far worse failure than a slow sync.
 
-- The former "API Servers" are reframed as the **Metadata Service**, and the former "Block Servers" as the **Storage Service**, to better reflect responsibilities.
-- The system separates **metadata (strongly consistent)** from **block contents (eventually consistent)** and **search (eventually consistent)**, enabling independent optimization of each layer.
+### Storage lifecycle and security
 
-### Key Tradeoffs Discussed
+**Cold storage for old versions.** Most version history is never read again after a short window — a user restores last week's version far more often than last year's. A background job migrates blocks belonging to versions past some threshold (say, 30 days, and unreferenced by any file's current version) from the hot tier to a cheaper, higher-latency cold tier (erasure-coded, fewer replicas). Version history dominates total storage volume at scale, so moving 90%+ of it to a tier costing a fraction as much per GB is one of the largest cost levers in the system.
 
-- **Strong vs. eventual consistency:** metadata is strongly consistent; chunk propagation and search are eventually consistent.
-- **Availability vs. consistency:** sync prioritizes availability.
-- **Replication vs. erasure coding:** durability vs. storage overhead.
-- **Snapshot vs. differential versioning:** restore speed vs. storage efficiency.
-- **Push vs. polling vs. long polling:** immediacy and connection cost vs. simplicity.
-- **Pre-signed URLs + direct-to-blob upload:** offloads bandwidth from API servers.
-- **Delta sync / dedup:** bandwidth and storage savings at the cost of hashing/metadata complexity.
+**Encryption at rest.** Every block is encrypted before being written to disk via envelope encryption: a per-block data-encryption key (DEK) encrypts the bytes, and that DEK is itself encrypted by a master key held in a key-management service (KMS), so a compromised disk alone yields nothing without KMS access. TLS everywhere is table stakes and worth stating explicitly.
 
-### Discussion Extensions
-- Tension between strong consistency and high availability; consider tuning consistency per operation.
-- Reducing block-server load by moving online presence/sync logic, and handling clients that go offline via the offline backup queue.
+**ACLs.** Every read or write must pass a permission check against the `permissions` table, resolved through the folder hierarchy (sharing a folder cascades access to its contents unless overridden deeper). Public share links are effectively an anonymous principal with a scoped, often expiring, role, and must be checked through the same code path as authenticated shares — special-casing "public link" access is a classic place authorization bugs creep in.
 
----
+## Trade-offs
 
-**Reference:** *System Design Interview - An Insider's Guide* by Alex Xu. Copyright 2020 Byte Code LLC.
+| Decision | Option A | Option B | When A wins | When B wins |
+|---|---|---|---|---|
+| Change delivery | Long polling | Persistent WebSocket/stream | Infrequent events, flaky proxy-heavy networks, minimal connection state | Sub-second latency or true bidirectional traffic (e.g., live cursors) |
+| Chunking strategy | Fixed-size blocks | Content-defined chunking (CDC) | Simplicity, uniform sizes ease bin-packing | Small mid-content edits (documents, logs) — dedup and delta sync work far better |
+| Conflict policy | Last-writer-wins | Keep-both-versions | Low-stakes metadata where losing an edit is cheap | User documents, where silent data loss is unacceptable |
+| Metadata store | Sharded relational (SQL) | Wide-column / KV store | Transactional multi-row updates and rich permission queries | Extreme write scale, simpler access patterns, looser consistency |
+| Old version storage | Keep on hot tier | Migrate to cold/archive tier | Frequent, latency-sensitive restores expected | Bulk of version history (the common case) — large cost savings |
+| Block replication | Full replication (3x copies) | Erasure coding (~1.5x overhead) | Hot data needing fast, simple reads/repairs | Cold/archival data at scale, where storage cost dominates |
+
+## Failure Modes and Pitfalls
+
+**Designing at file granularity instead of block granularity.** The most common interview mistake: treating "upload a file" as the atomic operation. It immediately breaks delta sync, dedup, and bandwidth efficiency — usually the single biggest signal an interviewer is watching for.
+
+**Forgetting the notification channel is a hint, not a guarantee.** If "client got the push" is treated as what keeps devices in sync, one dropped connection silently desyncs a client forever. The reconciliation pull ("what changed since cursor X") has to be the real source of truth; push only accelerates it.
+
+**Torn writes on the version pointer.** Updating `files.current_version_id` and inserting the new `versions` row as two separate, non-transactional writes is a real bug pattern: a crash between them leaves a file pointing at a version whose blocks were never fully committed. This must be one atomic transaction.
+
+**Unbounded conflict-copy proliferation.** A keep-both-versions policy with no user-facing surfacing or cleanup leaves folders quietly filling with `(conflicted copy)` files nobody resolves, eating quota.
+
+**Reference-counting bugs in dedup.** Decrementing a block's ref count outside a transaction that also covers "delete this version" can leak storage forever, or worse, delete a block still referenced elsewhere — a data-loss bug caused by an optimization meant to save space.
+
+**Treating offline sync as an edge case.** Mobile clients disconnect constantly. A bolted-on-late offline queue tends to have ordering bugs — replaying queued operations out of order, or missing that the base version they were queued against no longer exists.
+
+**Ignoring metadata hot-spotting.** Sharding by account ID is natural, but a few very large shared accounts can overwhelm a single shard. Design a path to further split hot shards.
+
+## Real-World Systems
+
+Dropbox famously started as a thin client over Amazon S3 and later moved most of its exabyte-scale block storage in-house onto a system called Magic Pocket, publicly discussed in their engineering blog, specifically because a general-purpose object store's cost and access-pattern assumptions stopped matching a sync product's actual workload — huge numbers of small, cold, deduplicated blocks — at their scale.
+
+Dropbox's client sync engine, rewritten and publicly documented around 2020–2021, moved from a single-threaded design to a multi-threaded, block-based Rust engine specifically to make delta sync, dedup, and conflict handling faster and more reliable — proof that block-level sync isn't just an interview concept.
+
+Google Drive sits on top of Google's internal distributed file systems (the lineage running from GFS through Colossus, per Google's public research papers), giving it exabyte-scale, erasure-coded, multi-datacenter storage without Drive's team building a blob store from scratch — a real instance of the control-plane/data-plane split this lesson describes.
+
+Content-defined chunking predates all of these products — it comes out of network file system research (LBFS) and rsync's delta-transfer algorithm, both aimed at saving bandwidth over slow links rather than at dedup, a reminder that "sync efficiently" and "store efficiently" often converge on the same mechanism from different motivations.
+
+## Interview Q&A
+
+**Q: Why not just store whole files and diff them at the byte level on every sync, instead of maintaining a persistent block store?**
+Byte-level diffing needs both sides to hold a full copy of the old version, which fails when a device has been offline for weeks or is brand new. A persistent, content-addressed block store lets any client reconstruct any version by fetching whichever blocks it's missing, independent of any other device's state.
+
+**Q: How do you handle a user deleting a folder with 10,000 files in it?**
+Mark the folder and its descendants deleted in one transaction or bounded batch, let a background job handle ref-count cleanup asynchronously, and keep soft-deleted rows around for a trash window before actual purge.
+
+**Q: What happens if the block service accepts an upload but the metadata commit fails?**
+The block becomes an orphan — uploaded but unreferenced. That's fine as long as garbage collection is ref-count-driven and only reclaims zero-count blocks after a grace period; avoid the opposite failure, a metadata commit succeeding while pointing at blocks never actually written.
+
+**Q: How would you support real-time collaborative editing on top of this design?**
+You wouldn't, directly — file-level version commits are far too coarse for keystroke-level collaboration. That needs a different model (operational transforms or CRDTs over a shared, mergeable structure) layered beside this system, with the collaborative editor treating its document as a special file type with its own real-time path.
+
+**Q: How do you prevent a public share link from becoming a permanent, unrevocable backdoor?**
+Store links as rows with an expiration and a revocation flag, checked on every access, not just at creation. Treat "revoke" as invalidating any cached permission decision immediately — keep permission checks off long-TTL caches.
+
+**Q: Your notification service is a single point of connection for 25 million devices — how do you scale it?**
+Shard connections across many notification servers (consistent-hashed by account ID), keep each server's state to "which accounts have an open connection right now," and route the metadata service's change-publish step to the right shard via an internal pub/sub layer.
+
+**Q: How do you decide chunk size?**
+It trades metadata overhead against dedup/delta granularity: smaller chunks catch smaller edits and dedup better but multiply block rows and hash lookups; larger chunks cut metadata volume but waste bandwidth around a small edit. CDC with a target average size (a few hundred KB to low single-digit MB) and bounded min/max is the common middle ground.
+
+## Glossary
+
+| Term | Common misconception | Precise definition |
+|---|---|---|
+| Content-addressed storage | It's just a cache key convention | An object's address is derived from a hash of its own bytes, so identical content always maps to the same address regardless of source, enabling automatic dedup |
+| Content-defined chunking (CDC) | Same as fixed-size chunking, just fancier | Block boundaries are chosen from local content via a rolling hash, so a mid-file edit doesn't shift every subsequent chunk boundary |
+| Delta sync | Any incremental upload | Transferring only the blocks that changed between two versions, identified via content-addressed diffing — not just "avoiding a full re-upload" in a vague sense |
+| Long polling | A worse version of WebSockets | The server holds a request open until an event or timeout, then the client immediately reopens; chosen for simplicity and proxy/firewall compatibility, not as a lesser fallback |
+| Eventual consistency | The system is often wrong | Replicas converge to the same state given no new writes, with no bound on how quickly — correctness is about the *eventual* state, not the interim one |
+| Last-writer-wins | The "wrong" answer to conflicts | A valid conflict-resolution policy where the most recent write becomes authoritative and earlier concurrent writes are discarded; appropriate when losing a write is an acceptable cost |
+| Erasure coding | A form of compression | Data is split into fragments plus parity fragments so the original can be rebuilt from any subset of a given size — durability with less overhead than full replication |
+| Reference counting (blocks) | A nice-to-have for tidiness | The mechanism that makes safe dedup possible: bytes are only deleted once no version of any file references that block |
+| Envelope encryption | Encrypting a file twice for safety | Data is encrypted with a data key, and that data key is itself encrypted by a separate master key in a KMS, limiting the blast radius of a single key's compromise |
+| Cold storage tier | A backup copy of the data | A cheaper, higher-latency storage class for infrequently accessed data — the *primary* copy, not a backup of a hot-tier copy |
+
+## Further Reading
+
+- [Andrew Tridgell and Paul Mackerras, "The rsync algorithm" (1996)](https://rsync.samba.org/tech_report/) — the original delta-transfer algorithm underlying the idea of syncing only changed regions of a file over a slow link.
+- [Muthitacharoen, Chen, and Mazières, "A Low-bandwidth Network File System" (LBFS), SOSP 2001](https://pdos.csail.mit.edu/papers/lbfs:sosp01/lbfs.pdf) — the paper that popularized content-defined chunking for bandwidth-efficient file sync.
+- [Dropbox Tech Blog, "Rewriting the heart of our sync engine"](https://dropbox.tech/infrastructure/rewriting-the-heart-of-our-sync-engine) — a real production account of moving a file-sync engine to a block-based, multi-threaded architecture.
+- [Dropbox Tech Blog, "Inside the Magic Pocket"](https://dropbox.tech/infrastructure/inside-the-magic-pocket) — how Dropbox built and operates its own exabyte-scale block storage system.
+- [DeCandia et al., "Dynamo: Amazon's Highly Available Key-value Store", SOSP 2007](https://www.allthingsdistributed.com/files/amazon-dynamo-sosp2007.pdf) — foundational reading on eventual consistency and conflict handling in distributed storage, directly relevant to the metadata consistency trade-offs above.
+- [Google Cloud Storage documentation, "Object Versioning"](https://cloud.google.com/storage/docs/object-versioning) — a concrete, current spec of how a large-scale object store models version retention and lifecycle, useful for grounding the version/cold-storage design.

@@ -1,672 +1,281 @@
-# Design Google Maps
+# Google Maps
 
-Google Maps is a web mapping platform that renders the world, finds places, and gives turn-by-turn navigation with live traffic. The interesting parts for a system-design interview are: serving billions of map tiles cheaply, turning addresses into coordinates (geocoding) and back, computing shortest paths over a continent-scale road graph, and producing an ETA that adapts to real-time traffic.
+## The Problem
 
----
+You've been asked to design a system that lets a few hundred million people see a map of the world on their phone, find a business by name or category, and get turn-by-turn directions with an arrival time that stays honest as traffic shifts underneath them. Said out loud, that's three products wearing a trench coat: a tile-serving image CDN, a search engine over places, and a routing engine over a graph. That's the first thing worth noticing — "Google Maps" is not one system, it's three systems sharing a map database and a brand.
 
-## Step 1 — Understand the Problem and Establish Scope
+The genuine difficulty isn't rendering a map — static tiles are a weekend project. The difficulty is that the underlying data (roads, business hours, live congestion, a bridge that closed yesterday) changes continuously while billions of reads assume it's stable enough to answer in well under a second. The "database" here is a snapshot of physical reality that's always slightly stale, read volume dwarfs anything a naive per-request computation could serve, and the correctness bar is unusually harsh: a wrong ETA annoys someone, but a router that sends a truck down a one-way street the wrong way, or a geocoder that resolves an address to the wrong city, causes real harm.
 
-### Functional requirements
+The second thing worth noticing is the central tension: precomputation versus freshness. Rendering the world's roads as tiles is expensive, so you want to precompute and cache aggressively — but traffic changes every few seconds, so you can't precompute the thing users actually want (an ETA) without folding live signals in at query time. Good designs separate "things that change slowly" (road geometry, tile pyramids, place metadata) from "things that change constantly" (live speeds, ETAs) and give each its own data path, rather than forcing one pipeline to do both jobs badly.
 
-1. **Map rendering** — display a map of any region at multiple zoom levels, panning/zooming smoothly.
-2. **Geocoding** — convert a textual address or place name into latitude/longitude, and reverse-geocode coordinates into an address.
-3. **Directions / routing** — given an origin and destination, return the best route (by time, distance, or other criteria) for driving, walking, cycling, transit.
-4. **Navigation** — turn-by-turn guidance that updates as the user moves, including rerouting.
-5. **ETA** — estimated time of arrival that reflects current and predicted traffic.
-6. **Location updates** — accept continuous GPS pings from active navigators (both to drive the UI and to feed the traffic model).
+## Requirements and Scope
 
-### Out of scope (call this out explicitly)
+**Functional requirements**
 
-- Street View, satellite imagery pipeline, business listings/reviews, indoor maps, lane-level AR. We acknowledge them but won't design them.
+- Pan and zoom a map, seeing roads, buildings, water, and labels smoothly from world view (zoom 0) down to street level (zoom ~19-20).
+- Search for a place by name, category ("coffee near me"), or free-text address and get ranked, disambiguated results (geocoding).
+- Given a latitude/longitude, return the nearest address or place (reverse geocoding) — heavily used by GPS-based apps.
+- Request a route between two or more points, get turn-by-turn directions, and see an ETA reflecting current traffic.
+- Re-route live as the user drives, adjusting for new congestion or a missed turn.
 
-### Non-functional requirements
+**Nonfunctional requirements** (all numbers below are mine, invented for this lesson)
 
-- **Massive read scale**: tile and routing reads dominate; writes (traffic ingest) are smaller but continuous.
-- **Low latency**: tiles should feel instant (<100 ms from edge); a route request should return in a few hundred ms.
-- **High availability**: a degraded map is acceptable, an unavailable one is not. Routing can fall back to stale traffic.
-- **Accuracy**: routes must be correct; ETA should be within a reasonable error band.
-- **Smooth navigation under poor connectivity** (tunnels, rural areas) — needs client buffering/prefetch.
-- **Cost efficiency**: tiles are the bulk of traffic; serving them from origin servers would be ruinously expensive, so caching/CDN is core.
+- Tile fetch: p99 under 100 ms from a nearby CDN edge — a map that stutters while panning feels broken.
+- Route computation: p99 under 300 ms for trips under ~50 km, since it sits in the critical path of "I want to leave now."
+- Geocoding: p99 under 150 ms.
+- Availability: 99.95% for all read paths — people rely on this to not miss flights.
+- Freshness: live traffic folded into ETAs within roughly 60-90 seconds of being observed; map data (new roads, closures) refreshed daily-to-weekly, with urgent closures pushed through a faster incident channel.
+- Scale target for this lesson: 700M monthly active users, 120M daily active users, 3 sessions/day, roughly 40 tile requests, 1 search, and a 30% chance of a route request per session.
 
-### Back-of-the-envelope estimation
+**Scoping questions worth asking**
 
-Assume **1 billion** monthly active users, and **first-order daily** numbers:
+- Are we designing map *authoring* (how road geometry enters the system) or just serving? (This lesson scopes to serving, with a light touch on ingestion.)
+- Raster tiles (pre-rendered images) or vector tiles (client-rendered geometry)? This changes storage math and client CPU/battery trade-offs substantially.
+- Driving only, or also walking/biking/transit? Transit routing needs schedules and headways — a different graph model, out of scope here.
+- Offline maps (download a region, route without connectivity)? That reshapes the client architecture.
+- Single country or global? Global forces partitioned road graphs and cross-border routing — one of the harder parts of this design.
 
-| Quantity | Estimate | Reasoning |
-|---|---|---|
-| DAU | ~200 M | ~20% of MAU |
-| Navigation sessions/day | ~50 M | a fraction of DAU navigate |
-| Location pings | 1 ping/sec during navigation | a 30-min trip = ~1,800 pings |
-| Peak ping QPS | ~1–2 M/s | concurrent active navigators × 1/s |
-| Tile requests | far larger than route requests | each pan/zoom fetches a grid of tiles |
+## Back-of-the-Envelope
 
-**Tile storage**: the world tiled at zoom levels 0–21. The number of tiles at zoom `z` is `4^z`. Summed across all levels this is on the order of **hundreds of billions of tiles**. Most are ocean/empty and compress to almost nothing; realistic detailed coverage with multiple styles still lands in the **petabytes** range. Key insight: tiles are **mostly static** and **highly cacheable**.
+**Worked example: tile request QPS.**
+120M DAU × 3 sessions/day × 40 tiles/session = 14.4 billion tile requests/day.
+14.4e9 / 86,400 s ≈ 166,700 req/s average. Map traffic peaks around commute windows, so plan for roughly 4-5× average: ~700,000-800,000 req/s at peak. That number alone tells you tiles must be served almost entirely from CDN/edge cache — no origin fleet is sized to absorb 700K QPS of dynamic computation.
 
-**Traffic data ingest**: ~1–2 M pings/sec × tens of bytes = tens of MB/s sustained — modest compared to tile bandwidth, but high-fan-in and continuous, so it needs a streaming buffer.
+**Worked example: search and routing QPS.**
+Geocoding: 120M DAU × 1 search/day = 120M/day → 120,000,000 / 86,400 ≈ 1,390 QPS average, ~5,500 QPS peak.
+Routing: 120M DAU × 0.3 requests/day = 36M/day → 36,000,000 / 86,400 ≈ 417 QPS average, ~1,700-2,000 QPS peak. Routing is far lower volume than tiles but far more compute-expensive per request, which is why it gets its own dedicated fleet rather than sharing infrastructure with tile serving.
 
----
+**Worked example: tile pyramid storage.**
+Assume vector tiles averaging 25 KB compressed (a reasonable blend of dense downtown and sparse rural tiles). At zoom `z` the world is a 2^z × 2^z grid.
+At z20: 2^20 × 2^20 ≈ 1.1 × 10^12 possible tiles; only ~15% of the globe is land with meaningful detail, so the effective count is ≈ 1.65 × 10^11 tiles — already too large to store naively.
+This forces the key design decision: you cannot precompute every tile at every zoom for the whole planet. High zooms (16-20) render on demand from a live geometry index for the tiny fraction anyone actually requests; only low-to-mid zooms (0-14) get fully precomputed. Storage for z0-14: Σ(2^z)² for z=0..14 ≈ 4^15/3 ≈ 3.6 × 10^8 tiles × 25 KB ≈ 9 TB — entirely tractable to keep warm across a CDN footprint.
 
-## Step 2 — Propose High-Level Design
+**Worked example: bandwidth.**
+700,000 tile req/s × 25 KB ≈ 17.5 GB/s ≈ 140 Gbps at global peak. Spread across ~30 major edge regions, that's under 5 Gbps per region — comfortably within normal CDN capacity, which is the entire point of pushing this to the edge instead of a central origin.
 
-### Core geospatial idea: tiling and geohashing
+**Worked example: location-ingestion pipeline.**
+If 60M of the 120M DAU are actively navigating at peak hours and each device pings every 5 seconds: 60,000,000 / 5 = 12,000,000 pings/second at absolute peak — three orders of magnitude larger than routing QPS, and the reason ingestion has to be a streaming aggregation pipeline rather than something that touches the routing graph directly per ping.
 
-The whole system rests on **partitioning the surface of the Earth into a discrete grid** so that we can name, cache, index, and shard by location.
+## High-Level Architecture
 
-- **Web Mercator tiles**: the standard. The world is a square; at zoom `z` it's a `2^z × 2^z` grid of 256×256-pixel tiles. A tile is addressed by `(z, x, y)`. Zooming in one level quadruples the tile count and doubles resolution. This is exactly the addressing a CDN loves: an immutable URL per `(z, x, y, style)`.
-- **Geohash**: encodes lat/long into a short string where shared prefixes mean spatial proximity. Useful for **range queries**, **proximity search**, and **sharding** location data so that nearby pings/objects land near each other.
-- **S2 / H3** (production systems) are more sophisticated cell systems (S2 uses a Hilbert curve on a cube-projected sphere; H3 is hexagonal). For an interview, geohash conveys the idea; mention S2/H3 as the real-world refinement that avoids geohash's distortion near boundaries.
+The system splits into three loosely coupled subsystems sharing a common map-data store: tile serving, geocoding/places, and routing+ETA. A CDN fronts the first, dedicated read-optimized indices back the second, and a graph service with a live-traffic overlay powers the third.
 
-### Major services
+```mermaid
+flowchart TD
+    Client["Mobile / web client"]
+    CDN["Tile CDN edge cache"]
+    TileSvc["Tile rendering service"]
+    GeoAPI["Geocoding API"]
+    GeoIdx["Geocoding index"]
+    RouteAPI["Routing API"]
+    GraphSvc["Routing graph service"]
+    TrafficSvc["Live traffic aggregator"]
+    MapStore["Map data store"]
+    Ingest["Location ingestion pipeline"]
 
-```
-            ┌────────────┐      ┌──────────────┐
-  Client ──▶│   CDN/Edge │─────▶│  Tile Service │──▶ Tile store (object storage)
-            └────────────┘      └──────────────┘
-                 │
-                 ├──▶ Geocoding Service ──▶ Place/Address index
-                 │
-                 ├──▶ Routing Service  ──▶ Road graph store + traffic cache
-                 │
-                 └──▶ Location Service ──▶ stream (Kafka) ──▶ Traffic pipeline
-```
-
-1. **Tile service (+ CDN)** — serves pre-rendered raster or vector tiles by `(z, x, y)`. Almost everything is cached at the edge.
-2. **Geocoding service** — forward and reverse geocoding over an address/place index.
-3. **Routing service** — shortest-path over the road graph with traffic-weighted edges; returns route geometry + ETA + turn instructions.
-4. **Location/navigation service** — receives GPS pings, drives turn-by-turn guidance, detects off-route conditions, triggers reroutes, and forwards anonymized pings to the traffic pipeline.
-5. **Traffic pipeline** — aggregates pings into per-road-segment speeds, feeds the routing edge weights and the ETA model.
-
-### API design (sketch)
-
-```
-# Tiles (cacheable, GET, served by CDN)
-GET /tiles/{style}/{z}/{x}/{y}.{png|mvt}
-
-# Geocoding
-GET /geocode?q="1600 Amphitheatre Pkwy"      -> [{lat, lng, formattedAddress, placeId, confidence}]
-GET /reverse?lat=..&lng=..                     -> {formattedAddress, components, placeId}
-
-# Directions
-POST /directions
-  body: { origin:{lat,lng}, destination:{lat,lng}, mode:"drive", departAt, alternatives:true }
-  resp: { routes:[ { polyline, distanceMeters, durationSeconds, steps:[...], etaSeconds } ] }
-
-# Navigation session / location updates
-POST /nav/{sessionId}/location
-  body: { lat, lng, heading, speed, timestamp, accuracy }
-  resp: { onRoute:bool, nextManeuver, distanceToManeuver, updatedEta, reroute? }
+    Client -->|"tile requests"| CDN
+    CDN -->|"cache miss"| TileSvc
+    TileSvc --> MapStore
+    Client -->|"search query"| GeoAPI
+    GeoAPI --> GeoIdx
+    GeoIdx --> MapStore
+    Client -->|"route request"| RouteAPI
+    RouteAPI --> GraphSvc
+    GraphSvc --> MapStore
+    GraphSvc --> TrafficSvc
+    Client -->|"location pings"| Ingest
+    Ingest --> TrafficSvc
 ```
 
-Notes:
-- Tile GETs are **idempotent and immutable per version** → set long `Cache-Control: max-age` + content-hash/version in the path so a style update is a new URL (cache busting without purges).
-- Directions is a POST in practice (large bodies, no caching of personalized/traffic-sensitive results), though GET is fine conceptually.
+A client panning the map fires dozens of tile requests per second, nearly all absorbed by the CDN edge since tiles for popular regions are hot and shared across every user viewing the same city. A cache miss falls through to the tile rendering service, which serves a precomputed tile or renders one on demand at high zoom.
 
-### Data model
+A search request goes to the geocoding API, which queries a purpose-built index — not the tile renderer's store, since the access pattern differs completely (fuzzy text matching plus geographic ranking, versus spatial range reads for tiles).
 
-**Road graph** — the heart of routing:
-- **Nodes**: intersections (and graph-split points). Each has lat/lng.
-- **Edges**: road segments connecting two nodes. Attributes: length, speed limit, road class (highway/arterial/local), one-way flag, turn restrictions, time-dependent restrictions, current traffic speed.
-- Stored as an adjacency structure. For continent-scale graphs you don't keep the whole thing hot per query; you **partition** it (see deep dive) and precompute shortcuts.
+A routing request asks the graph service for a shortest path under current conditions. The graph service doesn't recompute traffic per request; it reads current edge weights from the live traffic aggregator, fed continuously by the ingestion pipeline consuming pings from navigating devices. This is the one genuinely real-time write path feeding a real-time read path, and it's where most of the design budget belongs.
 
-**Geocoding index** — addresses, POIs, place polygons; spatially indexed (geohash / S2 / R-tree / inverted index for text) to support both text lookup and nearest-neighbor.
+The map store — road geometry, addresses, POIs — updates via an offline pipeline on a much slower cadence, pushed to all three subsystems as new immutable data versions.
 
-**Tiles** — pre-rendered blobs in object storage, keyed by `(style, version, z, x, y)`.
+## Deep Dives
 
----
+### Three subsystems, one shared substrate
 
-## Step 3 — Design Deep Dive
+Tiles want massive fan-out, cacheable reads; geocoding wants fuzzy ranked text search; routing wants graph traversal with live-mutable edge weights. Different access patterns want different storage engines, and coupling them means a routing spike (a stadium event snarling traffic) can't take down tile serving for everyone else. The only legitimate shared piece is the underlying map data — road centerlines, POI records, boundaries — modeled as its own versioned store each subsystem consumes independently, not a shared mutable database all three write to.
 
-### 3.1 Serving map tiles cheaply
+### Map tiles: the zoom pyramid and the CDN
 
-**Vector vs raster tiles**
-- **Raster** (PNG/WebP): rendered server-side, simple client, large bytes, one image per style/zoom.
-- **Vector** (e.g. Mapbox Vector Tiles): geometry + attributes; the client renders. Smaller, restylable on the fly, smooth zoom/rotation, label re-placement. Modern maps prefer vector; raster is the simpler interview answer.
+A tile is a fixed-size square (256×256 or 512×512 px for raster; an equivalent bounding box of geometry for vector) addressed by `(z, x, y)` — zoom, column, row — under the standard Web Mercator scheme where zoom `z` divides the world into a 2^z × 2^z grid.
 
-**Why a CDN is non-negotiable**
-- Tiles are static and shared by all users → cache hit rates are extremely high (popular city centers are requested constantly).
-- Pushing tiles to **edge POPs** serves them near users at <50–100 ms and offloads origin almost entirely. This is the single biggest cost lever.
-- Versioned URLs (`/tiles/{style}/{version}/{z}/{x}/{y}`) make cache invalidation trivial: ship a new version, old tiles age out naturally.
-
-**Tile generation**
-- An **offline rendering pipeline** consumes raw geographic data (roads, water, landuse, labels) and produces tiles per zoom/style. This is a batch job; only changed regions are re-rendered. Hot, popular tiles are pre-warmed into the CDN; the long tail (empty ocean, remote areas) is rendered lazily or stored compressed.
-- **Pre-render popular zoom levels** eagerly; render rare deep-zoom tiles on demand and then cache.
-
-**Client behavior**
-- The client requests the **grid of tiles** covering the viewport plus a margin, and **prefetches adjacent tiles** in the pan direction. It keeps a local cache so panning back is instant and to survive brief disconnects.
-
-### 3.2 Geocoding
-
-**Forward geocoding** (text → coordinates):
-- Parse and normalize the query (abbreviations, country formats, typos).
-- Use an **inverted text index** over address components + a ranking model (proximity to the user, popularity, match confidence).
-- Return candidates with confidence; interpolate along a street segment when an exact house number isn't a known point.
-
-**Reverse geocoding** (coordinates → address):
-- Spatial lookup: find the enclosing/nearest address or place. Use a **spatial index** — geohash prefix scan, S2 cell lookup, or R-tree — to get nearby candidates fast, then pick the best (containing polygon for a building, nearest segment for a street address).
-
-**Sharding**: geocoding data shards naturally **by region/geohash prefix**, keeping a country or city's data colocated. Heavily queried regions (large cities) may need finer splits.
-
-### 3.3 Routing / shortest path
-
-The naive answer is **Dijkstra** or **A\*** (A\* with a straight-line/haversine heuristic prunes the search toward the destination). On a graph with hundreds of millions of nodes, plain Dijkstra per request is too slow for interactive latency. Production uses **preprocessing-based speedups**:
-
-| Technique | Idea | Trade-off |
-|---|---|---|
-| **A\*** | Heuristic-guided Dijkstra | Easy, helps, but still slow continent-scale |
-| **Contraction Hierarchies (CH)** | Precompute "shortcut" edges by contracting nodes in importance order; query does a bidirectional search over a much smaller effective graph | Very fast queries (ms), but preprocessing must be redone when edge weights change a lot |
-| **Customizable Route Planning (CRP)** | Separate the slow topology preprocessing from a fast **metric customization** step, so traffic-updated weights can be re-applied cheaply | Better fit for live traffic; more complex |
-| **Graph partitioning / overlay graphs** | Partition the map into regions; precompute boundary-to-boundary distances; route in 3 hops: source→boundary, across overlay, boundary→dest | Scales to continents; partition boundaries need care |
-
-**Why partitioning matters**: you can't load the planetary graph for every query. Partition the road network into cells (often geohash/S2-aligned). Long-distance routes traverse a small **overlay graph** of region boundaries (mostly highways), and only expand detail near the endpoints. This mirrors how humans navigate: local streets → highway → local streets.
-
-**Edge weights are time-dependent**: travel time on an edge depends on the road's traffic at the time you'll actually traverse it, which for a long route is *in the future*. So edge cost = `f(segment, predicted_speed_at_arrival_time)`. This is why CH's static-weight assumption is awkward and CRP-style customization or live re-weighting is preferred.
-
-**Alternatives & criteria**: return 2–3 routes (fastest, shortest, fewer tolls). Mode (drive/walk/bike/transit) selects different edge sets and weights; transit routing is a separate time-expanded graph over schedules.
-
-### 3.4 Navigation, location updates, and rerouting
-
-**Session flow**
-1. Client starts a nav session; server returns the route polyline + maneuver list + initial ETA.
-2. Client streams **location pings (~1/s)** to the location service.
-3. Server (or client, for resilience) performs **map matching**: snap the noisy GPS point to the most likely road segment using the road geometry and recent trajectory (an HMM/Viterbi map-matcher handles GPS noise and parallel roads).
-4. Detect **off-route**: if matched position deviates beyond a threshold for N consecutive pings, **trigger a reroute** from the current position to the destination.
-5. Continuously **recompute ETA** from current position + live traffic.
-
-**Resilience under poor connectivity**
-- The route and upcoming maneuvers are **buffered on the client**, so guidance continues through tunnels/dead zones without server round-trips.
-- Pings are **batched and retried** when connectivity returns; the UI never blocks on the network for the next instruction.
-
-**Two roles of a ping**: (a) drive *this* user's UI, and (b) feed the **traffic model** in aggregate (anonymized). Decouple them — the UI path is synchronous/low-latency; the analytics path is fire-and-forget into a stream.
-
-### 3.5 Adaptive ETA with live traffic
-
-**Ingest → aggregate → serve** pipeline:
-
-1. **Ingest**: millions of pings/sec land on the location service and are published to a durable **stream (Kafka)**. The stream absorbs bursts and decouples producers from the slower aggregation consumers.
-2. **Map-match & aggregate**: stream processors snap pings to road segments and compute **rolling average speeds per segment** over short windows. Sparse/low-volume segments fall back to **historical/predicted speeds** for that segment at that time-of-day/day-of-week.
-3. **Publish traffic**: per-segment current speeds are written to a fast **traffic cache** (in-memory KV) that the routing service reads as edge weights, and a **prediction model** estimates speeds at future arrival times for long routes.
-4. **ETA** = sum over route segments of `length / speed(segment, predicted_time_at_segment)`, plus turn/junction penalties. For a long trip, the speed used for a far-away segment is the *predicted* speed when you'll reach it, not its speed now.
-
-**Why predicted, not just current**: by the time you reach a highway 40 minutes away, current congestion there is irrelevant; the model uses historical patterns + current trend to predict. ETA is continuously corrected as you progress and as live data refines the prediction.
-
----
-
-## Step 4 — Wrap Up
-
-### Scaling and bottlenecks recap
-
-- **Tiles**: the dominant bandwidth cost; solved by **versioned, immutable, CDN-cached** tiles with client prefetch. Origin sees only cache misses.
-- **Routing latency**: solved by **graph preprocessing** (contraction hierarchies / CRP / overlay graphs over partitioned regions) so queries are milliseconds, not seconds.
-- **Traffic ingest fan-in**: solved by a **streaming buffer (Kafka)** + windowed aggregation; the UI path is kept separate and synchronous.
-- **Geospatial sharding**: **geohash/S2** partitions tiles, geocoding data, road-graph cells, and location streams so nearby data colocates and queries stay local.
-- **ETA accuracy**: live + historical speeds, future-time prediction, continuous recomputation.
-
-### Additional considerations
-
-- **Hot regions**: dense cities concentrate tile, geocode, route, and ping load → finer sharding and more replicas for those geohash cells.
-- **Privacy**: traffic pings must be **anonymized and aggregated**; never store identifiable trajectories in the traffic model.
-- **Consistency model**: maps tolerate **eventual consistency** — slightly stale traffic or a not-yet-rendered new road is acceptable; availability and latency win.
-- **Map data updates**: roads, closures, and turn restrictions change. New road data flows through the rendering pipeline (new tile version) and the routing preprocessing (re-customization), ideally incrementally per region.
-- **Failure modes**: if the traffic cache is down, route on **historical speeds**; if routing is overloaded, shed to cached/precomputed common routes; tiles keep serving from CDN even if origin is degraded.
-
-### Key takeaways
-
-- Everything is anchored on **discretizing the globe** (tiles + geohash/S2) so you can cache, index, and shard by location.
-- **CDN-cached static tiles** make a planet-scale map economically viable.
-- **Routing at scale = preprocessing**, not raw Dijkstra; partition the graph and precompute shortcuts/overlays.
-- **ETA is a streaming + prediction problem**, not a static distance/speed division.
-
----
-
-## Deep Dive: Back-of-the-Envelope Math
-
-### Constants and assumptions
-
-| Constant | Value | Notes |
-|---|---|---|
-| MAU | 1 × 10^9 | global |
-| DAU/MAU | 0.20 | 2 × 10^8 DAU |
-| Active navigators at peak | 1 × 10^6 | a fraction of DAU, peaks in commute hours |
-| Pings/sec per active nav | 1 | ~1 ping/sec, ~1.8k pings per 30-min trip |
-| Tile request fanout per viewport load | 12–60 | depending on device pixel ratio and zoom |
-| Panning session/zoom-in | 20 viewport loads / session | a user opening Maps sees a few dozen tile grids |
-| Address searches / day | 1 × 10^9 | ~5 per DAU, geocoder is hot |
-| Route requests / day | 2 × 10^8 | ~1 per DAU |
-| Earth surface area | 510 × 10^12 m² | |
-| Web Mercator tile edge at z=0 | 40,075 km | full equator |
-| Tile pixel size | 256 × 256 | or 512 for high-DPI |
-
-### Tile universe at zoom levels 0..21
-
-The number of tiles at zoom `z` is `4^z`. Summing `4^z` for `z = 0..21` gives `4^22 - 1 / 3 ≈ 5.6 × 10^12` tiles at the deepest level. In practice:
-
-- Zoom 0–10: covers the world coarsely, ~1.2 M tiles total. **All rendered**, fit on a single disk.
-- Zoom 11–15: regional detail, ~4.3 × 10^9 tiles. ~5% are "interesting" (have roads/buildings), the rest are ocean/desert/forest at this scale. ~200 M interesting tiles.
-- Zoom 16–18: street-level, ~70 × 10^9 tiles globally. ~30% interesting, ~20 B interesting tiles.
-- Zoom 19–21: building-level, ~5 × 10^12 tiles. Sparse content, only ~5–10% are interesting; a significant fraction can be empty/blank.
-
-At an average of 5–10 KB of compressed vector per interesting tile, the "interesting" subset lands in the **low-tens of TB** even before aggressive tile compression; raster is 2–4× larger. The number cited in the chapter (hundreds of billions of tiles, petabytes) includes the long tail of blank tiles; the **active** working set is on the order of **tens of TB of vector data**.
-
-### Bandwidth math (the number that matters)
-
-Assume 200 M DAU × 20 viewport loads/session × 24 tiles/viewport ≈ **9.6 × 10^10 tile fetches/day** ≈ **1.1 M tile requests/sec on average, ~3 M/sec at peak**. At 5 KB per vector tile: **~15 GB/sec average, ~45 GB/sec at peak**. This is why origin-served tiles would be ruinous: a single origin would need ~10 Gbps just to keep up at peak, and that's before any cache. With a CDN, the same workload is served from RAM at the edge, costing a fraction of a cent per GB.
-
-### Traffic ingest math
-
-- Peak ping QPS: 1 M navigators × 1 ping/sec = **1 × 10^6 pings/sec**.
-- Per-ping payload (anonymized): `{segmentId, speed, ts, deviceClass}` ≈ 60 bytes.
-- Bandwidth: 1 M × 60 B = **60 MB/sec** at peak. Sustainable on a single Kafka broker; sharded by region for headroom.
-
-### Routing math
-
-- Continent-scale graph: ~10^8 nodes, ~3 × 10^8 edges for OSM-grade data.
-- Plain Dijkstra explores ~10^7 nodes per query → too slow. A* with great-circle heuristic prunes ~10× → still 10^6 nodes. With Contraction Hierarchies the effective search graph is ~10^3–10^4 nodes → milliseconds.
-
-### ETA math
-
-- For a 30-km route with 200 segments, summing per-segment `length / speed` is 200 floating-point divisions. Negligible.
-- The expensive part is **maintaining the speed prediction per segment**: at 10^7 road segments globally with 5-min freshness, that's ~3.3 × 10^4 updates/sec. Trivial.
-- The hard part is **the prediction model**: 10^7 segments × (time-of-day × day-of-week × seasonality) = a large but tractable model; training and serving are not the bottleneck, **freshness** of the live feature is.
-
----
-
-## Deep Dive: ASCII Architecture Diagrams
-
-### Diagram 1 — End-to-end navigation request (sequence)
-
-```
-  Mobile App        Edge/CDN        Routing Svc       Road Graph        Traffic Cache    Map-Match Svc
-      │                │                 │                │                  │                │
-      │ POST /dirs     │                 │                │                  │                │
-      │ (origin, dest) │                 │                │                  │                │
-      │───────────────▶│                 │                │                  │                │
-      │                │ /directions     │                │                  │                │
-      │                │────────────────▶│                │                  │                │
-      │                │                 │ load region    │                  │                │
-      │                │                 │ graph shard    │                  │                │
-      │                │                 │───────────────▶│                  │                │
-      │                │                 │                │                  │                │
-      │                │                 │ pull current   │                  │                │
-      │                │                 │ edge weights   │                  │                │
-      │                │                 │─────────────────────────────────▶│                │
-      │                │                 │                │                  │                │
-      │                │                 │ A* + CH (with time-dep weights)  │                │
-      │                │                 │   compute top-2 routes          │                │
-      │                │                 │                │                  │                │
-      │                │  routes JSON    │                │                  │                │
-      │                │◀────────────────│                │                  │                │
-      │ routes + ETA   │                 │                │                  │                │
-      │◀───────────────│                 │                │                  │                │
-      │                │                 │                │                  │                │
-      │ start nav      │                 │                │                  │                │
-      │                │                 │                │                  │                │
-      │ ping @1Hz      │                 │                │                  │                │
-      │───────────────▶│                 │                │                  │                │
-      │                │ POST /nav/loc   │                │                  │                │
-      │                │────────────────▶│                │                  │                │
-      │                │                 │ map-match      │                  │                │
-      │                │                 │─────────────────────────────────────▶             │
-      │                │                 │                │                  │ segmentId+speed│
-      │                │                 │ on-route? ETA delta?             │                │
-      │                │                 │                │                  │                │
-      │                │ nav response    │                │                  │                │
-      │                │◀────────────────│                │                  │                │
-      │ updated UI     │                 │                │                  │                │
-      │◀───────────────│                 │                │                  │                │
+```mermaid
+flowchart LR
+    Z0["Zoom 0: 1 tile, whole world"]
+    Z5["Zoom 5: 1024 tiles, country view"]
+    Z12["Zoom 12: ~16.7M tiles, city view"]
+    Z18["Zoom 18+: on-demand render, street view"]
+    Z0 --> Z5 --> Z12 --> Z18
 ```
 
-Key path latencies (target): edge → routing ≤ 200 ms p99; routing → map-match ≤ 50 ms p99; map-match → ETA update ≤ 50 ms p99. Total nav cycle ≤ 300 ms p99.
+Low zooms have few tiles and near-universal demand (zoom 0-6 is a handful of tiles, hit constantly) — ideal for aggressive precomputation and long CDN TTLs. High zooms have astronomically many possible tiles but each is requested by a tiny population (people currently looking at that exact block), so precomputing them globally wastes storage on tiles nobody fetches. The practical split: fully precompute zoom 0-13ish, render on demand (shorter-lived cache) for zoom 14+, keyed off a live spatial index rather than a giant flat tile store.
 
-### Diagram 2 — Tile request and CDN cache hierarchy
+Client fetch pattern: the client computes which tiles cover the viewport plus a prefetch margin, requests them in parallel (typically 15-30 in-flight), and the CDN serves from a cache keyed by `(z, x, y, style, data-version)`. That `data-version` component matters — bumping it on a map-data update lets old and new tiles coexist instead of invalidating the whole CDN at once.
 
-```
-  Mobile App         PoP  Edge       PoP  Mid-Tier       Origin Shield       Tile Store (S3)
-      │                  │                │                  │                     │
-      │ GET /tiles/      │                │                  │                     │
-      │   streets/       │                │                  │                     │
-      │   12/2048/1353   │                │                  │                     │
-      │─────────────────▶│                │                  │                     │
-      │                  │ HIT?           │                  │                     │
-      │                  │ (most likely)  │                  │                     │
-      │ ◀────tile bytes──│                │                  │                     │
-      │                  │                │                  │                     │
-      │ MISS path:       │                │                  │                     │
-      │                  │                │                  │                     │
-      │ GET /tiles/...   │                │                  │                     │
-      │─────────────────▶│                │                  │                     │
-      │                  │ MISS           │                  │                     │
-      │                  │───────────────▶│                  │                     │
-      │                  │                │ HIT?             │                     │
-      │                  │                │ (regional cache) │                     │
-      │                  │                │                  │                     │
-      │                  │                │ MISS             │                     │
-      │                  │                │─────────────────▶│                     │
-      │                  │                │                  │  GET S3 (signed)    │
-      │                  │                │                  │────────────────────▶│
-      │                  │                │                  │ ◀──── tile bytes ───│
-      │                  │                │ ◀──── tile ─────│                     │
-      │                  │ ◀──── tile ───│                  │                     │
-      │ ◀──── tile ──────│                │                  │                     │
-      │                  │                │                  │                     │
-      │                  │ (each layer populates its cache on the way back)
-```
+**Worked example, vector tiles specifically:** a vector tile ships geometry (road centerlines, building footprints) plus a small style-independent payload, rasterized client-side at render time. One tile then serves every visual style (day/night/satellite) without separate storage per style — a 4-5× storage reduction versus raster tiles, which need a distinct rendered image per style and often per zoom increment. That's why most modern map clients favor vector tiles: the storage math and instant-restyle property both win, at the cost of pushing render CPU/battery load onto the device.
 
-Cache hit rate math: a typical map session repeats a few key tiles (home, work) over and over. Edge hit rate is ~95% for any large user base. Origin sees <1% of requests.
+### Geocoding and reverse geocoding
 
-### Diagram 3 — Traffic pipeline (data flow)
+Geocoding (text → coordinates) and reverse geocoding (coordinates → nearest address) are different enough problems to warrant different indices behind the same API.
+
+Forward geocoding needs tokenized, typo-tolerant text matching over addresses and place names, joined with relevance ranking so a nearby result outranks one 3,000 km away. This is a search-engine problem (inverted index + geographic filtering), not a database scan:
 
 ```
-  Active Nav Pings                       Windowed Aggregator             ML Predictor
-        │                                        │                            │
-        │ Kafka topic:                            │                            │
-        │ "pings.raw" (60 B)                      │                            │
-        │ 1 M/s peak                              │                            │
-        ▼                                        ▼                            │
-  ┌─────────┐    ┌─────────────────┐    ┌──────────────────┐    ┌──────────┐  │
-  │ Kafka   │───▶│ Map-Match       │───▶│ Speed Aggregator │───▶│ Live KV  │  │
-  │ Cluster │    │ Worker (Flink)  │    │ (5-min window)   │    │ (Redis)  │  │
-  └─────────┘    └─────────────────┘    └──────────────────┘    └──────────┘  │
-        │                                        │                            │
-        │                                        └─────────────┐              │
-        │                                                      ▼              ▼
-        │                                              ┌──────────────────────────┐
-        │                                              │   ETA Predictor          │
-        │                                              │   (sparse + historical)  │
-        │                                              └──────────────────────────┘
-        │
-        │ (also)
-        ▼
-  ┌─────────────┐
-  │ S3 /        │  (anonymized pings, long-term analytics)
-  │ Data Lake   │
-  └─────────────┘
+-- doesn't scale to ~1,400 QPS average / ~5,500 peak:
+SELECT * FROM addresses
+WHERE full_address ILIKE '%1200 main%'
+ORDER BY ST_Distance(location, :user_point)
+LIMIT 10;
 ```
 
-The pipeline is **stateless + horizontally scalable**: the windowed aggregator is a Flink job; state is in RocksDB; output is written to Redis (hot) and S3 (cold). Failure recovery is just "re-read from Kafka from last committed offset."
+Instead: an inverted text index (tokens → candidate IDs) intersected with a geospatial index (a quadtree, or an S2/H3-style cell hierarchy) narrows candidates to the user's region before ranking runs, so expensive scoring touches a few hundred candidates instead of the whole corpus.
 
-### Diagram 4 — Routing: contraction hierarchy intuition
+Reverse geocoding is purely geometric: given a lat/lng, find the containing region and nearest address point. A hierarchical cell system (S2, H3) computes the query point's cell ID in O(1) and looks up pre-indexed features in that cell and its neighbors — cell IDs beat naive R-trees at this scale because they're plain integers you can shard and cache on, turning "find nearby things" into key lookups instead of a tree descent.
 
+### Routing: the road network as a graph, partitioned
+
+Model roads as a directed graph: intersections are nodes, segments are directed edges (directional because one-ways and turn restrictions are), each edge carrying a base free-flow traversal weight plus turn-restriction metadata at nodes.
+
+At global scale this graph has hundreds of millions of nodes and edges — too large for one machine's memory per query, and a naive Dijkstra over the whole thing would blow the 300 ms budget badly. Two techniques address this:
+
+1. **Partition into routing tiles**, spatially (often along the same cell hierarchy used for reverse geocoding), small enough to fit in memory per routing node, with explicit **border nodes** marking where a tile's roads connect to neighbors.
+2. **Precompute shortcuts (contraction hierarchies)** within each partition: contract "unimportant" nodes (a residential side street) and replace them with direct shortcut edges between "important" nodes (highway ramps), so a live query mostly hops across high-importance shortcuts and only descends to local streets near origin and destination. This is the same intuition as A* with a good heuristic, taken further by precomputing the hierarchy once, offline, instead of re-deriving search order per query.
+
+```mermaid
+flowchart LR
+    A["Origin node"] --> B["Local road segment"]
+    B --> C["Border node: tile edge"]
+    C --> D["Shortcut hop (contracted path)"]
+    D --> E["Border node: dest tile"]
+    E --> F["Local road segment"]
+    F --> G["Destination node"]
 ```
-  Original graph (top):                     CH-augmented (bottom):
-    A──B──C──D──E──F                              S
-       \  |  /  \  /                              │   shortcuts
-        \ | /    \/                                │
-         X──Y──Z                                  
-                                                high-importance nodes (S, T)
-                                                contracted first; shortcuts
-                                                bypass them
-  ─────────────────────────────────────────────────────
-  Query A → F:
-    A* + CH: A→S→T→F (3 hops, via shortcuts)
-    Plain Dijkstra:  A→B→C→X→Y→Z→E→F (8 hops, much larger explored set)
+
+**Cross-partition stitching:** for a route crossing tile boundaries (nearly all non-trivial routes do), the service resolves a coarse path across border nodes first, then fills in within-tile detail at each end — like planning a long flight by picking airports first, then local transport at each end. Get border-node metadata wrong (a turn restriction valid only from one direction) and you get plausible-looking but illegal routes; this is the trickiest correctness area in routing.
+
+### ETA with live traffic
+
+Three stages: ingest, aggregate, apply.
+
+**Ingestion.** Navigating devices report `(device_id_hashed, lat, lng, speed, heading, timestamp)` periodically. At 60M concurrent devices and a 5-second interval, that's ~12M pings/second at peak — too many to mutate a shared graph store directly. Pings publish to a streaming pipeline partitioned by geographic cell, so a city's pings land on one consumer shard.
+
+```mermaid
+sequenceDiagram
+    participant D as Device
+    participant I as Ingestion pipeline
+    participant A as Segment aggregator
+    participant G as Graph service
+    D->>I: location ping every 5s
+    I->>A: batched pings by geo cell
+    A->>A: map-match pings to road segments
+    A->>A: compute rolling avg speed per segment
+    A->>G: publish updated segment speeds
+    G->>G: apply overlay to edge weights
 ```
 
-CH makes queries dramatically faster by *not exploring* the low-importance local streets except near the origin and destination.
+**Aggregation.** Raw pings are noisy (GPS drift, a parked car) and unattached to a segment, so the aggregator map-matches each ping (heading, speed, proximity to known geometry) then computes a rolling average speed per segment over a short window (trailing ~2 minutes, refreshed every 15-30 seconds) — a windowed group-by turning a firehose of noisy points into a clean, low-cardinality signal, since there are far fewer segments than devices.
 
----
+**Incorporating into edge weights.** The graph service doesn't rebuild contraction hierarchies live — that's expensive, offline precomputation. Instead it maintains a fast-changing overlay of speed multipliers per segment, applied atop static edge weights at query time. A segment with a 40-second free-flow time whose current speed implies 90 seconds gets scaled accordingly for any query touching it over the next 15-90 seconds, until the next window refreshes it. Static structure precomputed rarely, dynamic weights refreshed constantly, applied as a multiplicative overlay rather than baked in — that separation is what makes sub-100-second freshness compatible with sub-300ms latency.
 
-## Deep Dive: Trade-off Tables
+### Update pipeline for map data
 
-### 1. Raster vs vector tiles
+Road geometry, address ranges, and POIs change far more slowly than traffic but still need a path in that doesn't require a redeploy. An offline batch pipeline ingests imagery changes, government feeds, and user-submitted edits, runs validation and conflation (merging multiple sources' claims about the same segment) plus review for high-confidence changes, then publishes a new immutable, versioned snapshot. Each subsystem subscribes and does a blue-green cutover — loading the new version fully before switching reads — so a bad ingest never partially corrupts a live index mid-query. Urgent changes (a closed bridge, a disaster) get a faster incident channel overlaying a targeted correction without waiting for the next rebuild.
 
-| Property | Raster (PNG/WebP) | **Vector (MVT/Mapbox)** |
-|---|---|---|
-| Bytes per tile | 10–30 KB | 2–10 KB (geometry + attrs) |
-| Restylable on the client | no (per-style re-render) | **yes** (theme in client) |
-| Smooth zoom across levels | "pixelated" between zooms | **continuous** |
-| Label placement | server-rendered, fixed | **client-side, can re-flow on rotation** |
-| Render cost on client | none (it's a bitmap) | meaningful (WebGL/Canvas) |
-| Server render pipeline | rasterizer per (style, z) | once for vector, client stylizes |
-| Best for | low-end devices, simple UI | modern, smooth, interactive maps |
+### Scale math for location ingestion, sanity-checked
 
-### 2. Routing algorithms: Dijkstra / A* / CH / CRP / ALT
+Check the 12M pings/second peak against the aggregation output rate — that ratio is why this architecture works. There are a few hundred million road segments worldwide, but only a fraction (say 8 million) carry meaningful traffic at any moment. One updated speed per active segment per 15-second window: 8,000,000 / 15 ≈ 533,000 updates/second into the overlay — roughly 20× smaller than the raw ping rate. That reduction is the point of the aggregation tier: lossy compression from noisy per-device firehose to clean per-segment signal, letting the graph service hold live weights in memory and serve 300ms-budget queries against them.
 
-| Algorithm | Preprocess cost | Query time | Handles live traffic? | Memory |
-|---|---|---|---|---|
-| Dijkstra | none | O(N log N) bad | trivially (re-weight) | low |
-| A* | none | O(N) good w/ heuristic | trivially | low |
-| **CH** (Contraction Hierarchies) | hours, redo on weight changes | **<10 ms** | hard (CH is weight-sensitive) | medium |
-| **CRP** (Customizable) | hours for topology; seconds for metric | **<10 ms** | **excellent** | medium |
-| **ALT** (A* + Landmarks) | minutes | ~5–10× faster than A* | yes | small |
-| Overlay / Hub Labels | hours | <5 ms | hard (precomputed) | large |
+## Trade-offs
 
-The interview-friendly answer is "CH or CRP for live traffic; CRP when traffic updates are frequent."
+| Approach | Latency | Complexity | Storage/Cost | Freshness | Ops burden |
+|---|---|---|---|---|---|
+| Raster tiles, precompute all zooms | Excellent (cache hit) | Low | Very high (image per zoom × style) | Poor (re-render on any change) | Low once built |
+| Vector tiles, precompute low zoom + render-on-demand high zoom | Very good | Medium-high | Much lower (one payload, GPU styles it) | Good | Medium |
+| Naive Dijkstra over full global graph | Poor (seconds) | Low to implement, doesn't scale | Low storage, high compute per query | N/A | High, hard to size |
+| Partitioned graph + contraction hierarchies | Excellent (ms) | High (precompute, border stitching) | Medium (extra shortcut edges) | Good, with overlay | Medium-high |
+| Bake live traffic into hierarchy directly | Excellent in theory | Very high, arguably infeasible | High rebuild cost per change | Excellent in theory, unusable in practice | Very high |
+| Traffic as multiplicative overlay on static edges | Excellent | Medium | Low (overlay is small) | Good, matches aggregation window | Medium |
+| Strong global consistency for map reads | Poor under latency/partition | High coordination cost | N/A | N/A | High |
+| Eventually consistent, versioned snapshots | Excellent | Medium | Low | Good enough (data changes slowly) | Low-medium |
 
-### 3. Geocoding: Elasticsearch vs dedicated spatial index
+The recurring theme: "obviously more correct" options (bake traffic into the hierarchy, keep map reads strongly consistent globally) get rejected because their update rate doesn't match their rebuild cost, not because they're wrong in principle. Ask how often each kind of data changes and how expensive making that change visible is, then route it to the tier — precomputed, streaming overlay, or on-demand — whose cost profile matches.
 
-| Property | Elasticsearch | **S2/H3-aware geocoder** | PostGIS |
-|---|---|---|---|
-| Text relevance ranking | excellent | must layer on top | poor |
-| Spatial prefix queries | okay | **excellent** | good |
-| Scale to global POIs | medium (sharding pain) | high | low |
-| Custom scoring (popularity, user location) | easy | manual | manual |
-| Cost at 1 B Q/day | high | medium | high |
+## Failure Modes and Pitfalls
 
-Production: a hybrid — Elasticsearch for text relevance, an S2/H3 spatial index for candidate generation, then a custom ranker for "this user is 2 km from the result so it should rank above an exact-text match that's 50 km away."
+- **"Just precompute everything" tile storage.** Skipping the pyramid math and proposing full z0-z20 precomputation is off by 2-3 orders of magnitude versus render-on-demand at high zoom.
+- **Undirected graphs or missing turn restrictions.** Routes the wrong way down a one-way street, or through an illegal turn — the single most common routing correctness bug.
+- **Rewriting the hierarchy per traffic update.** Sounds correct, is operationally infeasible; the overlay pattern exists to avoid exactly this.
+- **Border-node stitching bugs.** Off-by-one errors at tile boundaries produce routes fine within a city but subtly wrong at the crossing point.
+- **Map-matching failures near parallel roads.** A ping near a highway can match onto a frontage road, silently corrupting that segment's speed — fixed by weighting heading and trajectory, not just distance.
+- **Cache stampede on data-version bumps.** Invalidating the whole CDN atomically instead of versioning the cache key causes a thundering-herd refetch.
+- **Ignoring cold, low-signal regions.** Sparse rural areas often have no live ping data; state the free-flow fallback explicitly rather than treating noise as confident.
+- **Treating reverse geocoding as "geocoding backwards."** It's a different index (point lookup vs. text search); one code path serves neither well.
 
-### 4. ETA model: live-only vs live+historical vs ML-predicted
+## Real-World Systems
 
-| Model | Quality | Cost | Failure mode |
-|---|---|---|---|
-| Live only (current segment speed) | poor on future segments | low | assumes future = now, wildly wrong in rush hour |
-| Live + historical fallback | decent | medium | reacts late to incidents |
-| **Live + historical + ML predicted** | **best** | high (training + serving) | needs careful retraining; sensitive to events |
+Google's public engineering material describes S2 geometry — an open-sourced hierarchical cell-indexing scheme dividing Earth's surface into cells on a cube-projected sphere — as a backbone for large-scale geospatial indexing. Hierarchical cell indices generally (S2 at Google, H3 at Uber, both open source) are now a standard building block industry-wide for "find things near this point" queries.
 
-### 5. Tile storage: S3 + CDN vs regional origin servers
+OpenStreetMap and its ecosystem (Mapbox, MapLibre, assorted open tile servers) are useful references for vector tiles specifically: the Mapbox Vector Tile specification is open and documented, a concrete way to see what actually goes into a tile payload.
 
-| Property | S3 + CDN | Regional origin |
-|---|---|---|
-| Cost per GB | low | medium |
-| Latency to user | edge (10–50 ms) | origin-region (100–300 ms) |
-| Cache invalidation | versioned URL (cheap) | purge API (slow) |
-| Update propagation | hours (CDN TTL) | instant |
-| Best for | mostly-static tiles | frequently-changing traffic overlays |
+Uber has published engineering posts on H3 and on its dispatch/ETA systems — relevant because dispatch-ETA overlaps heavily with the routing/ETA subsystem here, even though ride-hailing isn't map-tile serving.
 
----
+Traffic-data vendors like HERE and TomTom, which grew out of older in-car navigation and fleet businesses, have public material on probe-data aggregation; turning GPS pings into segment speed estimates predates smartphone mapping and traces back to commercial telematics.
 
-## Deep Dive: Real-World Case Studies
+Contraction hierarchies come from published academic routing research (Geisberger, Sanders, Schultes, Delling, mid-to-late 2000s), not any single company's invention — most production routing engines, commercial and open-source (OSRM, GraphHopper) alike, implement some variant of it or a related speedup technique (ALT, arc flags, hub labeling).
 
-### Google Maps (the original design)
+## Interview Q&A
 
-Google Maps' roadmap over 20+ years is a tour of the trade-offs above. The 2005 launch served raster tiles generated by an offline pipeline and pulled from MySQL-backed tile servers; the 2010s introduced vector tiles and the contraction-hierarchies-based routing engine; the 2018–2024 era added live traffic, lane-level guidance, and AR walking navigation.
+**Q: Why not one database for tiles, places, and routing?**
+Access patterns differ fundamentally — cacheable spatial reads, fuzzy ranked text search, graph traversal with mutable live weights. One engine serving all three means mediocre indices for at least two, and couples failure domains that should be independent.
 
-- **Tile architecture**: raster → vector (protobuf-encoded Mapbox Vector Tiles, then Google's own `.mvt` variant). Tiles are immutable, versioned by a content hash in the URL; the CDN never needs to be purged.
-- **Routing**: publicly described as a multi-level graph with Contraction Hierarchies + time-dependent edge weights. The "free-flow" baseline uses posted speed limits; live traffic overlays adjust.
-- **ETA**: Google has published multiple papers describing its traffic-prediction system (DeepMind collaboration, 2020+) using graph neural networks over road segments with historical + live features. The 50% accuracy improvement on ETA during the COVID period was a notable public result.
-- **Privacy**: the public model is "anonymized aggregated probe data" — a ping contributes to a segment average, not to an individual trajectory.
+**Q: A road just closed due to an accident — how does that reach the system before the next data-pipeline run?**
+Through a fast incident channel separate from the slow authoring pipeline: a targeted override marking edges blocked or heavily penalized, applied atop both the static graph and the traffic overlay, propagated within seconds instead of waiting for the next snapshot.
 
-### OpenStreetMap (OSM) and the tile server stack
+**Q: ETAs run 20% optimistic during rush hour — where do you look?**
+First the aggregation window size — too long a window lags a fast-worsening rush hour. Second, map-matching accuracy on the corridor — low speeds often trace to pings matched onto a faster parallel road. Third, whether the overlay multiplier applies to every edge on the route, not just the endpoints.
 
-OSM is the open-data source behind most non-Google maps. Its tile-serving stack is a useful interview example of how an open-source community handles the same problems at smaller scale.
+**Q: How do you keep tile storage from growing unbounded as detail increases over time?**
+Cap what's precomputed to low-to-mid zoom, render high zoom on demand, and use short TTLs plus LRU eviction at the CDN for that on-demand tier so cold tiles don't accumulate as permanent storage.
 
-- **Tile generation**: a pipeline (`tilemaker`, `osm2pgsql`, `osm-carto`) reads the OSM XML/PGF planet file and produces raster tiles. The full planet render at zoom 0–14 takes ~1 day on commodity hardware; deeper zooms are community-rendered per region.
-- **Tile serving**: a CDN fronts a render farm. `tile.openstreetmap.org` served tens of billions of requests per year before the policy tightened to protect the volunteer infrastructure; community runtimes now use tile-server implementations like `tileserver-gl`.
-- **Geocoding**: Nominatim is the canonical OSM geocoder, built on PostGIS. It is **slow** at scale compared to Google's geocoder and is a great example of "good enough for thousands of QPS, not for Google-scale."
-- **Routing**: OSRM (Open Source Routing Machine) and GraphHopper implement CH and ALT over OSM data and are used by default in many smaller apps.
+**Q: What happens routing across an ocean or to an island with no road connectivity?**
+The graph service recognizes disconnected components and fails gracefully with a clear "no route," or, for known cases, models a ferry as a special scheduled edge rather than pretending it's an ordinary road.
 
-### Mapbox
+**Q: How would you cut the 12M pings/second load without losing accuracy?**
+Adaptive ping intervals: back off frequency where local segment confidence is already high from other devices, and report often only in low-density areas or when speed/heading shifts sharply (a proxy for entering congestion).
 
-Mapbox is the commercial successor to the open-source Mapbox stack and is the canonical example of vector-tile-first design.
+**Q: Why contraction hierarchies instead of plain A* every time?**
+A* still explores a meaningful fraction of the live graph per query — too slow at global scale and high QPS. Contraction hierarchies do the expensive "what matters" work once, offline, so live queries mostly look up precomputed shortcuts instead of computing paths from scratch.
 
-- **Tiles**: vector tiles pre-rendered by `tippecanoe` and served via CDN. Custom styles rendered client-side.
-- **Geocoding**: a hosted service (formerly `mapbox-geocoding-v5`) that combines text relevance with proximity-based ranking.
-- **Routing**: optimized for "fast and pretty" — uses CH-style preprocessing; lower emphasis on live-traffic depth than Google.
-- **Adoption**: Snap Map, Strava, Facebook (parts of), and many news/mapping products use Mapbox; their API is a clean reference for the public-facing surface.
-
-### Waze (and the real-time traffic angle)
-
-Waze is the canonical example of a community-driven traffic system. Its design point is *the driver as a sensor*:
-
-- **Ingest**: every Waze-equipped phone is a probe — pings every few seconds with speed and heading.
-- **Aggregation**: server-side map-matching converts raw GPS into per-segment speeds, with a heavy emphasis on **incident detection** (sudden slowdowns = accidents, hazards, police).
-- **Editing**: Waze pioneered the "user-edited map" — closed roads, new roundabouts, gas prices — with editorial review.
-- **Architectural lesson**: Waze's traffic signal-to-noise ratio is lower than Google's (fewer users, lower density in many regions) but the *editorial* layer is a force multiplier. Acquired by Google in 2013, it now feeds incident data into Google Maps.
-
-### HERE Maps (and OpenLR)
-
-HERE (formerly Nokia/Navteq) is the second-largest commercial map provider and a useful counter-example to Google.
-
-- **Tile architecture**: vector-first since the early 2010s, similar to Mapbox but with a more enterprise/government customer base (automotive, fleet).
-- **Routing**: heavy emphasis on **truck routing** (height, weight, hazmat) and ADAS-grade geometry.
-- **OpenLR**: HERE published OpenLR, an open standard for **location referencing** — a compact encoding of a road segment's position so traffic reports can be matched between maps of different vendors. This is the "geocoding for road segments" problem and is widely used in automotive traffic feeds.
-
-### Uber / DeepETA and Lyft ETA models
-
-Ride-hailing ETAs are different from driving ETAs because the optimization target is "minimize driver-rider wait" not "minimize travel time" — but the data plumbing is informative.
-
-- **Uber's DeepETA** (publicly described 2019): a deep-learning model that predicts arrival time using a graph representation of the road network, historical trips, and live features (weather, time of day, events). Reduces ETA error by ~26% over the baseline gradient-boosted-tree model.
-- **Lyft**: similar architecture, with a public paper on their segment-speed and ETA service.
-- **Lesson for our design**: ML-predicted ETAs are now the bar; the interview answer should at least name this.
-
----
-
-## Deep Dive: Common Pitfalls & Failure Modes
-
-### 1. Stale tiles after a map data update
-
-**Symptom:** a new highway opens, but for weeks users see "no road here" or are routed the long way around.
-
-**Root cause:** tile rendering is a batch job; if it isn't triggered for the changed region, or if a new tile version is generated but the CDN is still serving the old version (cache TTL of weeks), users see stale data.
-
-**Fix:**
-- Treat map data updates as events: each change in the source GIS dataset triggers a partial re-render of affected tiles, with a new content hash, and the CDN URL is versioned so old tiles age out without explicit invalidation.
-- Run a **freshness monitor** that, for known landmarks (e.g., the new highway), periodically renders a tile and checks it against the source.
-
-### 2. Routing on stale traffic weights
-
-**Symptom:** ETA is consistently optimistic during rush hour. The map says "30 min," reality is 50 min.
-
-**Root cause:** the traffic cache is updated on a 5-min window, but commute conditions change in seconds. Or: the cache went read-only during an outage, and the system fell back to historical speeds that don't match the live regime.
-
-**Fix:**
-- Tier the traffic cache: **hot** segment speeds in memory with <30 s freshness; **warm** speeds in Redis with 1–5 min; **cold** historical averages in TSDB. Fall back tier-by-tier.
-- Add a **stale-cache detector** that compares a sample of live pings against the cached value; if divergence exceeds a threshold, force-refresh that segment.
-
-### 3. Geocoding "in this country" bias
-
-**Symptom:** "Paris" returns Paris, France to a user in Paris, Texas. Or "Springfield" returns the wrong one of 30+ Springfields.
-
-**Root cause:** the geocoder ranks purely on text relevance and global popularity, with weak location bias.
-
-**Fix:** bias the ranker by the user's current location, IP geolocation, or search history. This is a well-known ML problem; the system needs a "user location" feature in the ranker and a robust cold-start fallback (IP-based country/city).
-
-### 4. Graph explosion in the road network
-
-**Symptom:** the routing service OOMs on a long route because it expanded too many local nodes.
-
-**Root cause:** the graph partitioning scheme isn't actually partitioning — or the boundaries were defined at a level that still has too many nodes.
-
-**Fix:**
-- Always **bound the search** by a bounding box around origin and destination plus a "this region is fully expanded" radius (e.g., 50 km).
-- Use **cell-based shortcuts**: within a cell, expand freely; between cells, use precomputed boundary distances.
-- Profile per-region graph density; some areas (dense cities) need finer partitioning.
-
-### 5. Map matching failures on parallel roads
-
-**Symptom:** two adjacent one-way streets or a divided highway; the map-matcher keeps snapping the user to the wrong carriageway.
-
-**Root cause:** the HMM/Viterbi map-matcher is using only the closest segment, not the trajectory.
-
-**Fix:** the map-matcher must use a sequence of pings (not just one) and consider heading, speed, and the prior matched segment. Pure proximity matching will fail on parallel structures. A standard reference: Newson & Krumm (2009), "Hidden Markov Map Matching Through Noise and Sparseness."
-
-### 6. Routing that violates turn restrictions
-
-**Symptom:** the route says "turn left here" at a no-left-turn intersection.
-
-**Root cause:** the turn restriction isn't in the routing graph, or it's there but the search ignores it.
-
-**Fix:** turn restrictions are explicit edges in the graph (a "turn restriction node" that says "you cannot go from edge A to edge B"). Validate against a known fixture set on every graph build; CI must include turn-restriction regression tests.
-
-### 7. The "reroute loop" bug
-
-**Symptom:** the user is on a long route. One GPS ping is off. The system reroutes. The new route is longer. The next ping is "off-route again" (because the new route passes through the same spot). Reroute storm.
-
-**Root cause:** the reroute trigger fires on every off-route ping instead of N consecutive off-route pings with a distance threshold.
-
-**Fix:**
-- Off-route detection: require N consecutive pings more than ε meters off the polyline.
-- Cooldown: after a reroute, no second reroute within X seconds.
-- Snapshot: if the user re-enters the original route's polyline buffer, cancel any pending reroute.
-
-### 8. Privacy leak: stored identifiable trajectories
-
-**Symptom:** the traffic-ping store has user IDs and full GPS traces; a researcher runs an "anonymized" query and de-anonymizes individuals.
-
-**Fix:**
-- Strip user IDs at ingest; the traffic model never sees them.
-- Aggregate pings into segment-speed buckets within 5-min windows; never store the per-user trajectory.
-- Differential-privacy noise on the aggregates.
-- Compliance review: any new "personalized traffic" feature must be reviewed by privacy.
-
-### 9. Tile fetches exhausting the user's data plan
-
-**Symptom:** a user opens Maps in a low-bandwidth region and burns through 200 MB in a session.
-
-**Fix:** client-side tile compression, **conditional GETs** with `If-None-Match` for the ETag, lower pixel-ratio on slow networks, and a "lite" tile style for low-bandwidth mode.
-
----
-
-## Deep Dive: Interview Q&A
-
-### Q1. "Why CDN-cached tiles instead of a custom rendering service that generates tiles on demand?"
-
-**Answer sketch.** Tile rendering is **expensive** (it touches the full planet's worth of data) and tiles are **highly cacheable** (one tile is shared by millions of users). The break-even hit rate is very low — even a 50% cache hit makes on-demand generation wasteful. Add the latency: on-demand generation takes 100+ ms per tile, vs. <20 ms from edge cache. A CDN is the natural answer. On-demand rendering is only appropriate for the long tail of deep-zoom tiles in obscure regions.
-
-### Q2. "How do you keep ETAs accurate when traffic changes in real time?"
-
-**Answer sketch.** Two parallel paths: (1) **live traffic cache** updated every ~30 s with rolling average speeds per segment, populated by the streaming pipeline that map-matches incoming pings; (2) **historical baseline** (per-segment, per-time-of-day, per-day-of-week) for fallback when the live cache is sparse. ETA = sum of `length / max(live_speed, historical_speed × confidence)`. For long trips, weight the speed for a far-away segment by the **predicted** speed at the time of arrival (a small ML model). Continuously recompute as the user progresses and the prediction horizon shrinks.
-
-### Q3. "How do you route across continents in <100 ms?"
-
-**Answer sketch.** Partition the graph into cells. Precompute boundary-to-boundary distances as **shortcuts** (CH or hub labels). A query: expand from origin to the boundary of its cell (~1 ms), hop across the cell-boundary overlay graph (~1 ms), expand to destination in its cell (~1 ms). Total: a few ms for the search, plus per-segment speed lookup (a few ms), plus serialization. The whole thing is dominated by network latency to the user, not compute.
-
-### Q4. "What if we 10x to 10 B MAU? 100x to 100 B MAU?"
-
-**Answer sketch (10x).** Same architecture, more shards. Tiles are fine — the CDN already does most of the work. Routing: more graph cells, more replicas per region. Geocoding: more shards of the address index. Traffic ingest: scale the Kafka cluster linearly; the map-match and aggregation tier is the bottleneck, scale that horizontally. Risk: more pings means the live traffic model is denser, which improves accuracy — no fundamental ceiling.
-
-**Answer sketch (100x).** At 100 B MAU we're well past human population; the framing probably means "every connected device." This is the Waze-of-everything regime. The traffic pipeline becomes a continuous learning system: every device is a probe, and the segment-speed model must be a global GNN (à la DeepMind-Google Maps 2020) updated continuously. Routing latency becomes less interesting (CDN for everything) than prediction latency (how fresh can the model be). You'd also see **federated learning on the device** to keep personalization local.
-
-### Q5. "How do you go global — multi-region, multi-language, multi-jurisdiction?"
-
-**Answer sketch.** Three layers:
-- **Tile/render infra**: edge presence in each major region; tile generation per region because the data is local and the language set differs. CDN serves from the nearest edge.
-- **Geocoding**: data is regional; each region has its own shards and language-specific tokenizers. A global front router reads the user's locale from the request and routes to the right shard.
-- **Compliance**: traffic pings may be subject to data-residency laws (e.g., EU, China, India). Ingest and aggregate within the region; only ship aggregate outputs across borders. The data-residency boundary should be a first-class architectural line, not a config knob.
-
-### Q6. "How do you handle map data updates without breaking the world?"
-
-**Answer sketch.** Tiles are versioned: every change in the source GIS data produces a new tile version, and the CDN URL has the version in the path. Old tiles age out via the cache TTL — no explicit purge. The routing graph is also rebuilt incrementally per region on data changes, with the **CRP** trick: the topology (which nodes/edges exist) is rebuilt slowly; the metric (edge weights for traffic) is updated continuously. New roads appear with default speeds until traffic data populates them. The whole pipeline is event-driven: a change in OSM (or HERE, or your internal source) triggers a re-render of affected tiles and an incremental re-customization of the routing graph.
-
-### Q7. "What about offline / dead zones during navigation?"
-
-**Answer sketch.** The route polyline + maneuver list is delivered to the client once at the start of navigation. The client buffers upcoming maneuvers (next 5–10) locally, so guidance continues without a server round-trip. Pings during dead zones are buffered on the client and retried on reconnect; the server reconciles by replaying the trajectory. Map tiles for the route corridor are pre-fetched before departure (e.g., for the next 30 km), so even a tunnel doesn't break rendering. The reroute logic is the only piece that requires connectivity; in offline mode, the client shows "searching for signal" rather than auto-rerouting.
-
-### Q8. "How would you test this?"
-
-**Answer sketch.** Four layers: (a) **graph correctness fixtures** — known routes between landmarks must match the expected polyline; checked in CI on every graph build. (b) **geocoding fixtures** — a sample of address queries with expected coordinates and confidence. (c) **load tests** — synthetic pings from a fleet of headless nav clients, measuring end-to-end p99 propagation latency. (d) **canary regions** — push a new tile/routing build to one region first; compare ETAs and routing outputs against a holdout. (e) **chaos** — partition an edge POP, kill a routing shard, see whether traffic falls back to historical and tiles keep serving.
-
----
+**Q: How do you validate a new map-data snapshot doesn't introduce routing errors before going live?**
+Run automated route-diff tests against known-good historical routes (distance/time/turn-count deltas against thresholds), plus checks for common regressions (one-way flips, missing turn restrictions), before the blue-green cutover — not after.
 
 ## Glossary
 
-| Term | Definition | Common misconception |
+| Term | Common misconception | Precise definition |
 |---|---|---|
-| **Web Mercator** | A square projection of the Earth used by all major web maps. Distorts area near the poles but preserves shape and angles. | "It's accurate everywhere." No — Greenland looks as big as Africa. |
-| **Tile** | A 256×256 (or 512×512) pixel image or vector blob at a given zoom `(z, x, y)`. | "Tiles are always images." Vector tiles are geometry + attributes, not pixels. |
-| **Geohash** | Base-32 string encoding of lat/lng where shared prefix = spatial proximity. | "Geohash is uniform." It has large area distortion at edges of the 32-cell. |
-| **H3** | Uber's hexagonal hierarchical spatial index. | "Hexagons are more accurate than squares." Slightly, but the real reason is uniform neighbor counts (6 vs. 8). |
-| **S2** | Google's spherical geometry cell system, Hilbert-curve on a cube projection. | "S2 and H3 are interchangeable." They have different cell shapes, different APIs, different edge cases. |
-| **Contraction Hierarchies (CH)** | Routing speedup: precompute shortcuts by contracting low-importance nodes. | "CH is free." Preprocessing is hours, must be redone when weights change. |
-| **CRP (Customizable Route Planning)** | Two-level preprocess: slow topology, fast metric. | "CRP is the same as CH." It separates *what* the graph is from *how expensive* it is. |
-| **A\* / ALT** | A* with landmarks; heuristic-pruned shortest path. | "A* solves routing." A* alone doesn't scale continent-scale; it needs preprocessing. |
-| **Map matching** | Snap noisy GPS points to the road network using a sequence model (typically HMM). | "Map matching = closest segment." Proximity alone fails on parallel roads. |
-| **ETA** | Estimated time of arrival; sum of segment travel times with traffic + predicted traffic. | "ETA = distance / speed_limit." Real ETA uses live + predicted speeds. |
-| **Vector tile** | A protobuf-encoded blob of geometry + attributes; the client renders. | "Vector tiles are smaller than raster." Usually, but the bigger win is restylability and smooth zoom. |
-| **Overlay graph** | A coarser graph over a partitioned base graph, used to cross partitions cheaply. | "Just one big graph works." Try it; the in-memory cost is prohibitive. |
-| **CDN (Content Delivery Network)** | A geographically distributed cache that serves static content from the edge near the user. | "CDN is for images only." Map tiles, JS, and most static assets benefit equally. |
-| **Ingest** | The act of receiving and writing data into the system. | "Ingest is one API call." Production ingest is a stream with backpressure and durability. |
-| **Live traffic** | Per-segment current speed derived from probe data. | "Live traffic is exact." It's an estimate with confidence; sparse segments fall back to historical. |
-| **Histograms (for quantiles)** | Bucket counts recorded at ingest so quantiles can be merged across instances. | "Average the percentiles." Never — pre-aggregated percentiles cannot be averaged. |
-| **Push vs pull probes** | Pings actively sent by devices vs. pings scraped from devices. | "Pull is always fresher." Pull is fixed by the scrape interval; push can be near-real-time. |
-| **Tile pyramid** | The set of all tiles across zoom levels 0..max. | "Higher zoom = bigger image." Higher zoom = more tiles at finer resolution. |
-| **Distance matrix** | Precomputed travel time/distance between O-D pairs. | "Distance matrix = routing." It is a precomputed cache, not a substitute for live routing. |
+| Tile pyramid | A single tileset that scales automatically | A discrete set of tile layers, one per zoom level, each its own 2^z × 2^z grid; higher zooms aren't derived on the fly from lower ones, they're separately stored or rendered |
+| Vector tile | A vector image format like SVG | A binary payload (commonly MVT) encoding geometry and attributes for a tile's area, rasterized client-side at render time, not a pre-rendered image |
+| Geocoding | Any lookup involving a map | Resolving free-text (an address, a place name) to a geographic coordinate |
+| Reverse geocoding | The same operation run backwards through the same index | A distinct operation resolving a coordinate to the nearest address/place, typically served by a different spatial index than forward geocoding |
+| Contraction hierarchy | A caching layer on top of Dijkstra | A precomputed graph augmentation removing "unimportant" nodes and adding shortcut edges, so shortest-path queries skip most of the original graph |
+| Border node | An arbitrary tile boundary marker | A node in a partitioned routing graph with edges crossing into a neighboring partition, used to stitch cross-partition routes together |
+| S2 / H3 cell | A grid used only for display | A hierarchical spatial index assigning every point on Earth's surface an integer cell ID at a chosen resolution, enabling proximity queries via key range lookups rather than tree traversal |
+| Map matching | GPS is already accurate enough not to need this | Snapping a noisy GPS ping to the most probable actual road segment, using heading, speed, and known geometry |
+| Edge weight overlay | The same thing as recomputing the graph | A separate, frequently-updated structure (e.g., a segment-speed multiplier) applied at query time atop a rarely-recomputed static graph, avoiding rebuilds for live conditions |
+| Data version / snapshot | Map data is updated in place | An immutable, versioned copy of map data that downstream services cut over to atomically, letting old and new coexist during rollout |
+
+## Further Reading
+
+- [Google S2 Geometry Library](https://s2geometry.io/) — the open-source hierarchical spherical cell indexing library underlying much large-scale geospatial proximity indexing.
+- [Uber Engineering: H3 — Uber's Hexagonal Hierarchical Spatial Index](https://www.uber.com/blog/h3/) — a clear public writeup of a hex cell hierarchy for ETA and spatial aggregation, closely analogous to the segment-aggregation problem here.
+- [Mapbox Vector Tile Specification](https://github.com/mapbox/vector-tile-spec) — the open, documented binary tile format widely used across the vector-tile ecosystem.
+- [OSRM: Open Source Routing Machine documentation](https://project-osrm.org/) — a real routing engine implementing contraction-hierarchy-style speedups over OpenStreetMap data end to end.
+- [GraphHopper documentation](https://docs.graphhopper.com/) — a second open-source routing engine with public docs on contraction-hierarchy and speed-mode preprocessing.
+- Geisberger, Sanders, Schultes, Delling, "Contraction Hierarchies: Faster and Simpler Hierarchical Routing in Road Networks" (2008) — the original academic paper introducing the technique.
+- [OpenStreetMap Wiki: Slippy Map Tilenames](https://wiki.openstreetmap.org/wiki/Slippy_map_tilenames) — a plain public explanation of the z/x/y tile addressing scheme used by essentially every web map.

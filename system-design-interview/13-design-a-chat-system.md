@@ -1,872 +1,276 @@
 # Design A Chat System
 
-## Overview
-This chapter explores designing a chat system supporting 50 million daily active users with features including one-on-one messaging, group chat (max 100 people), online presence indicators, multi-device support, and push notifications.
+## The Problem
 
----
+You're asked to design a chat system: something in the spirit of WhatsApp, Slack, or iMessage. On the surface it looks like a CRUD app with extra steps — users send messages, messages get stored, other users read them. The reason this problem shows up constantly in interviews and in real infrastructure teams is that it forces you to reconcile three things that don't naturally cooperate: near-real-time delivery, durable ordered history, and a client population that is mostly offline at any given moment.
 
-## Step 1: Understand the Problem and Establish Design Scope
+A REST API with a database is fine for "store a message." It falls apart the moment you need "tell the other participant within a couple hundred milliseconds that a message arrived," because request/response has no way for the server to push to a client that isn't currently asking. So you need persistent connections, which means tracking *where* every user's connection currently lives across a fleet of servers, which means a discovery layer most CRUD systems never touch. Layer on group chats with thousands of members, multiple devices per user, and users who reappear after days offline, and you get a genuinely hard distributed systems problem behind a deceptively simple product surface.
 
-### Key Clarification Questions
+The sub-problems generalize well beyond chat. Connection management generalizes to any push-based system (live scores, collaborative editing, multiplayer games). Per-conversation ordering generalizes to any log-structured data problem. Fanout-on-write versus fanout-on-read generalizes to feeds, notifications, and pub/sub broadly. Understanding chat well means understanding a meaningful fraction of real-time systems design.
 
-**Chat Type & Scale:**
-- Support both one-on-one and group-based messaging
-- Support mobile and web applications
-- Target: 50 million daily active users
-- Maximum group size: 100 people
+## Requirements and Scope
 
-**Features:**
-- One-on-one chat with low delivery latency
-- Small group chat capability
-- Online presence indicators
-- Multiple device support (same account logged in simultaneously)
-- Push notifications
-- Text messages only (no attachments)
-- Message size limit: less than 100,000 characters
-- Chat history storage: permanent
+**Functional requirements** (a general-purpose chat product, not a specific vendor):
 
-**Non-Requirements (for now):**
-- End-to-end encryption (optional for future)
+- One-to-one messaging with text and small attachments (images, short clips).
+- Group conversations, from small friend groups (up to ~250 members) to large broadcast-style channels (tens of thousands of members).
+- Near-real-time delivery when the recipient is online; a notification and durable storage when they're not.
+- Multi-device support — the same account reads a consistent conversation state from a phone, laptop, and tablet.
+- Online/last-active presence for contacts.
+- Durable message history, retrievable months back without loss.
+- Sent/delivered/read receipts for 1:1 and small groups.
 
----
+**Nonfunctional requirements**, with concrete numbers used throughout this lesson:
 
-## Step 2: Propose High-Level Design and Get Buy-In
+- **Scale**: 150 million daily active users (DAU), averaging 40 messages/day each.
+- **Latency**: end-to-end delivery under 250 ms at p50 and under 1 s at p99 when both parties are connected.
+- **Availability**: 99.95% for the messaging path; brief reconnects are fine, message loss is not.
+- **Durability**: once acknowledged, a message must survive even a data-center failure.
+- **Ordering**: strict order within one conversation; no requirement for a global cross-conversation order.
+- **Consistency**: eventual consistency is fine for presence and receipts; message content needs no silent drops or duplicates.
 
-### Fundamental Operations
+**Scoping questions worth asking**, since the right architecture shifts a lot depending on the answers:
 
-The chat service must:
-1. Receive messages from clients
-2. Identify and route messages to correct recipients
-3. Store messages on server for offline recipients until they reconnect
+- 1:1 only, or groups too — and if groups, what's the realistic max size (50 vs 50,000 changes the fanout strategy entirely)?
+- Is end-to-end encryption required, or is TLS plus encryption-at-rest sufficient?
+- Mobile-first (push notifications matter a lot) or desktop-first (persistent connections are cheaper to assume)?
+- How long must history remain retrievable — 30 days, or forever?
+- Is multi-device sync in scope for v1, or is one active session per account acceptable?
+- Is media in scope, or just text — media changes storage and CDN requirements substantially?
 
-### Client-Server Communication Model
+## Back-of-the-Envelope
 
-Clients connect to a centralized chat service rather than communicating directly with each other. The service handles storage and message relay.
+**Worked example: message throughput.** 150,000,000 DAU × 40 messages/day = 6,000,000,000 messages/day. Average QPS = 6,000,000,000 / 86,400 ≈ 69,444 messages/second. Assume a 5x peak-to-average ratio (evening and lunch concentration), giving a peak write QPS of roughly 350,000 messages/second. Reads (recipients fetching, plus receipts) run comparable or higher — call it 400,000–500,000 QPS at peak.
 
-### Network Protocol Selection
+**Worked example: storage for message history.** Assume an average serialized message (body + IDs + timestamp + metadata) is ~150 bytes, retained indefinitely. 6,000,000,000 × 150 bytes ≈ 900 GB/day. Over a year: 900 GB × 365 ≈ 328 TB/year raw. With 3x replication for durability, that's roughly 1 PB/year just for message rows — the reason chat systems lean on storage engines built for high write throughput and cheap horizontal scaling rather than a single relational primary.
 
-#### Polling
-- Client periodically asks server for new messages
-- Highly inefficient due to constant unnecessary requests
-- Wastes server resources answering negative responses
+**Worked example: connection server capacity.** Assume 40% of DAU are concurrently connected at peak: 60,000,000 concurrent WebSocket connections. If one connection server comfortably holds 50,000 persistent connections with headroom for heartbeat and framing CPU, you need 60,000,000 / 50,000 = 1,200 connection servers at peak — which is why service discovery for "which of 1,200+ machines holds this user's socket" is a first-class problem, not an afterthought.
 
-#### Long Polling
-- Client holds connection open until messages arrive or timeout occurs
-- **Drawbacks:**
-  - Sender and receiver may connect to different servers; HTTP-based servers are typically stateless
-  - Difficult for server to detect disconnected clients
-  - Inefficient for inactive users (still generates periodic timeout-based reconnections)
+**Worked example: bandwidth and heartbeat load.** At 350,000 messages/second with an average ~400-byte delivered envelope, delivery bandwidth is 350,000 × 400 ≈ 140 MB/s ≈ 1.12 Gbps, before heartbeats. If each of the 60,000,000 connections pings every 30 seconds, that's 60,000,000 / 30 = 2,000,000 heartbeats/second — larger than message-send QPS itself, which is why presence needs its own lightweight path rather than sharing the message pipeline.
 
-#### WebSocket (Selected Approach)
-- Bidirectional, persistent connection initiated by client
-- Begins as HTTP connection, upgraded via handshake
-- Works through firewalls (uses port 80/443)
-- Server can push updates to client asynchronously
-- Superior choice for both sending and receiving due to efficiency
+## High-Level Architecture
 
-### High-Level Architecture
+A chat system splits into a **connection layer** (stateful, holds live sockets), a **stateless service layer** (auth, validation, fanout decisions), and **storage/messaging backbones** (durable message store, sync cursors, presence, and a queue decoupling send from fanout).
 
-The system divides into three major categories:
-
-#### Stateless Services
-Traditional request/response services handling:
-- User login/signup
-- User profile management
-- Service discovery (provides clients with available chat server addresses)
-- Authentication
-- Group management
-
-Uses load balancer for request routing; can be monolithic or microservices.
-
-#### Stateful Service
-**Chat Service** maintains persistent WebSocket connections with clients. Clients remain connected to the same server as long as it's available.
-
-#### Third-Party Integration
-**Push Notification Service** alerts users of new messages when app is inactive.
-
-### Scalability Considerations
-
-**Concurrent Connection Capacity:**
-- Estimate: 10KB memory per connection
-- 1 million concurrent users ≈ 10GB memory
-- *Single-server design is unacceptable* (single point of failure, lacks redundancy)
-- Start with single-server design but architect for distribution
-
-### Complete High-Level Design
-
-```
-Users → Load Balancer → API Servers + Notification Servers
-                           ↓
-                      Real-time Service
-                    (Chat + Presence Servers)
-                           ↓
-                        KV Stores
+```mermaid
+flowchart LR
+  Client["Mobile / web client"] -->|"WebSocket"| GW["Connection gateway"]
+  GW --> CS1["Connection server A"]
+  GW --> CS2["Connection server B"]
+  CS1 --> API["Chat service (stateless)"]
+  CS2 --> API
+  API --> Q["Message queue"]
+  Q --> Fanout["Fanout worker"]
+  Fanout --> CS1
+  Fanout --> CS2
+  API --> MsgDB["Message store (LSM-based)"]
+  API --> Presence["Presence store (in-memory)"]
+  Fanout --> Push["Push gateway"]
+  Push --> APNsFCM["APNs / FCM"]
 ```
 
-**Components:**
-- **Chat servers:** Facilitate message sending/receiving
-- **Presence servers:** Manage online/offline status
-- **API servers:** Handle login, signup, profile changes
-- **Notification servers:** Send push notifications
-- **Key-value store:** Persist chat history
+A client opens a persistent WebSocket through the **connection gateway**, which load-balances and records — in a shared registry — which connection server holds that user's socket. When a client sends a message, it reaches whichever connection server holds its socket, gets forwarded to the stateless **chat service** for validation, and is durably written to the **message store** before the sender gets an ack. The write is also published to a **message queue**, decoupling "safely stored" from "delivered to every recipient." A **fanout worker** consumes that queue, looks up live sockets via the same registry, and pushes down them; if a recipient has no live connection, it hands off to the **push gateway**, which talks to APNs/FCM instead. The **presence store** is deliberately separate and in-memory — high-volume, low-value-per-write, cheap to lose and recompute from fresh heartbeats, unlike message content.
 
-### Storage Strategy
+## Deep Dives
 
-#### Data Types
-1. **Generic data** (user profile, settings, friend lists) → Relational databases
-2. **Chat history** → Key-value stores
+### Scoping the Conversation Model: 1:1, Small Groups, and Large Channels
 
-#### Chat Data Characteristics
-- Enormous volume (60 billion messages daily across major platforms)
-- Random access needed for search, mentions, specific message jumps
-- Read-to-write ratio approximately 1:1 for one-on-one chat
+Not all "conversations" are the same workload, and treating them identically is the most common design mistake in this exercise.
 
-#### Why Key-Value Stores
-- Easy horizontal scaling
-- Very low latency access
-- Handle long-tail data access better than relational databases
-- Proven by industry leaders (Facebook Messenger uses HBase; Discord uses Cassandra)
+A **1:1 conversation** has two participants — fanout is trivial, at most a couple of live sockets to push to, cheap enough to do synchronously in the request path. A **small group** (up to ~250 members) still fits **fanout-on-write**: the fanout worker looks up every member's connection(s) and pushes to each, at most a few hundred socket writes per message. A **large channel** (tens of thousands to millions of mostly-reading members) breaks that assumption — pushing synchronously to 500,000 live sockets creates a write burst that can knock over the connection layer. These switch to **fanout-on-read**: store the message once, keep a lightweight per-user cursor of "last read position," and let clients pull on activity, or push only in small rate-limited batches.
 
----
-
-## Step 3: Design Deep Dive
-
-### Data Models
-
-#### Message Table for One-on-One Chat
-
-| Column | Type | Purpose |
-|--------|------|---------|
-| message_id | bigint | Primary key; determines message sequence |
-| message_from | bigint | Sender user ID |
-| message_to | bigint | Recipient user ID |
-| content | text | Message body |
-| created_at | timestamp | Message creation time |
-
-*Note:* Cannot rely on created_at for sequencing because multiple messages may share identical timestamps.
-
-#### Message Table for Group Chat
-
-| Column | Type | Purpose |
-|--------|------|---------|
-| channel_id | bigint | Partition key; identifies group/channel |
-| message_id | bigint | Part of composite primary key |
-| user_id | bigint | Message sender ID |
-| content | text | Message body |
-| created_at | timestamp | Message creation time |
-
-**Composite Primary Key:** (channel_id, message_id)
-
-#### Message ID Generation
-
-Requirements:
-- Must be globally unique
-- Should be sortable by time (newer rows have higher IDs than older ones)
-
-**Approaches:**
-1. **Auto-increment** (MySQL-style) - not available in NoSQL systems
-2. **Global 64-bit sequence number** (Snowflake) - complex to implement but ensures global uniqueness
-3. **Local sequence number** - only unique within a group channel; sufficient for message ordering within single channel; simpler implementation
-
-### Service Discovery
-
-**Purpose:** Recommend optimal chat server for client based on geographical location, server capacity, and other criteria.
-
-**Technology:** Apache Zookeeper (popular open-source solution)
-
-**Process:**
-1. User A initiates login
-2. Load balancer routes to API servers
-3. API servers query Zookeeper for available chat server
-4. Zookeeper returns best server (e.g., Server 2)
-5. User A establishes WebSocket connection to assigned server
-
-### Message Flows
-
-#### One-on-One Chat Flow
-
-```
-User A → Chat Server 1 → (1) Request message ID from ID generator
-                         (2) Push message to message sync queue
-                         (3) Store in KV store
-                         (4a) If User B online: forward to Chat Server 2
-                         (4b) If User B offline: send to PN servers
-User B ← Chat Server 2 ← Receive message
+```mermaid
+flowchart TD
+  Msg["New message arrives"] --> Size{"Conversation size"}
+  Size -->|"1:1 or small group"| Push["Fanout-on-write: push to live sockets"]
+  Size -->|"Large channel"| Store["Store once, advance cursor"]
+  Store --> Pull["Clients pull on activity"]
+  Store --> Batch["Batched, rate-limited push"]
 ```
 
-**Detailed Steps:**
-1. User A sends message to Chat Server 1
-2. Chat Server 1 requests unique message ID from ID generator
-3. Message pushed to message sync queue
-4. Message stored in key-value store
-5a. If User B is online → forward to Chat Server 2
-5b. If User B is offline → send push notification via PN servers
-6. Chat Server 2 forwards message to User B through persistent WebSocket
+The scoping question "what's the max group size?" from earlier determines which strategy is safe as a default; real systems implement both and pick per-conversation based on member count.
 
-#### Message Synchronization Across Multiple Devices
+### The Connection Layer: WebSockets and Service Discovery
 
-Each device maintains `cur_max_message_id` variable tracking latest message ID on that device.
+Chat needs the server to push to a client without being asked first. Plain HTTP can't do that; you need long-polling, SSE, or a full-duplex socket. **WebSocket** is standard for chat because it's bidirectional over one long-lived TCP connection — client and server both send on the same channel without repeated handshake overhead. Long-polling works as a network-restrictive fallback but wastes a request cycle per idle interval; SSE is push-only and needs a second channel for client-to-server sends.
 
-**New Message Criteria:**
-- Recipient ID equals logged-in user ID
-- Message ID in KV store exceeds `cur_max_message_id`
+The consequence is that **connection servers become stateful** — a given user's live socket exists on exactly one instance at a time. This is why the connection layer needs a **connection registry**: a fast key-value store mapping `user_id → (connection_server_id, socket_handle)`, updated on connect/disconnect, extended to a set of `(device_id, server_id)` pairs for multi-device. The fanout worker consults it before every delivery; if the user isn't present, it falls through to push notifications.
 
-This allows each device to independently sync new messages without conflicts, since each tracks its own progress separately.
+Connection server failure needs explicit handling: every socket on a crashed instance is gone, and registry entries pointing to it are stale until clients detect the drop and reconnect elsewhere. Because reconnect storms after an outage can overwhelm the gateway, production systems add jittered backoff so reconnects don't all land in the same second.
 
-#### Small Group Chat Flow
+### The Message Send Path: IDs, Ordering, and Delivery
 
-**Design Choice:** Copy message to each recipient's message sync queue (individual inbox)
+Two problems sit at the center of the send path: how clients agree on order within a conversation, and what actually happens end-to-end.
 
-**Advantages:**
-- Simplifies sync flow; clients only check own inbox
-- Acceptable for small groups
+A single auto-increment key doesn't scale horizontally, and wall-clock timestamps alone are unreliable — clocks drift, and near-simultaneous sends need a stable tiebreak. The practical answer is a **conversation-scoped monotonic sequence number**, paired with a globally unique message ID (Snowflake-style: timestamp bits + shard bits + per-millisecond counter) for storage and deduplication. Clients sort by sequence number for stable order and detect gaps to know when to re-fetch.
 
-**Limitations:**
-- Infeasible for large groups (WeChat limits to 500 members)
+**Worked example: message ID composition.** A 64-bit ID split as 41 bits of millisecond timestamp, 10 bits of shard/worker ID (1,024 generators), and 12 bits of per-millisecond sequence (4,096 per generator) supports 1,024 × 4,096 ≈ 4.19 million unique IDs per millisecond cluster-wide — far above our peak of 350,000 messages/second (350 per millisecond).
 
-**Reception Side:** Recipients receive messages from multiple senders; each maintains inbox containing messages from various senders.
+```mermaid
+sequenceDiagram
+  participant A as Sender client
+  participant CS as Connection server
+  participant Chat as Chat service
+  participant DB as Message store
+  participant Q as Queue
+  participant Fan as Fanout worker
+  participant B as Recipient client
 
-### Online Presence
-
-Presence servers manage online status via WebSocket connections with clients.
-
-#### User Login Flow
-
-After WebSocket connection establishment:
-- User's online status saved to KV store
-- `last_active_at` timestamp recorded
-- Presence indicator shows user as online
-
-#### User Logout Flow
-
-- Online status changed to offline in KV servers through API servers
-- Presence indicator updates accordingly
-
-#### User Disconnection Handling
-
-**Problem:** Frequent network disconnects (e.g., tunnel traversal) would constantly toggle presence indicator, creating poor user experience.
-
-**Solution:** Heartbeat mechanism
-
-**Implementation:**
-- Client sends heartbeat event to presence servers every 5 seconds
-- If heartbeat received within threshold (e.g., 30 seconds), user marked online
-- If no heartbeat within threshold, user marked offline
-- Prevents status flapping from brief connection interruptions
-
-#### Online Status Fanout
-
-**Model:** Publish-subscribe system where each friend pair maintains a channel
-
-**Process:**
-- When User A's status changes, event published to channels: A-B, A-C, A-D
-- Users B, C, D subscribe to respective channels
-- Friends receive status updates via WebSocket
-- Communication happens in real-time through WebSocket
-
-**Scalability Note:** For large groups (100,000+ members), fetching status on group entry or manual refresh is more efficient than pushing individual status change events.
-
----
-
-## Step 4: Wrap Up
-
-### Core Architecture Summary
-
-**Key Components:**
-- Chat servers for real-time messaging
-- Presence servers for online status management
-- Push notification servers
-- Key-value stores for chat history persistence
-- API servers for auxiliary functionalities
-- Service discovery via Zookeeper
-- WebSocket for client-server communication
-
-### Additional Discussion Topics (if time permits)
-
-**Media Support:**
-- Extend system to support photos and videos
-- Address compression, cloud storage, thumbnail generation
-
-**End-to-End Encryption:**
-- Implement sender-only, recipient-only message visibility
-- Reference WhatsApp implementation
-
-**Client-Side Caching:**
-- Cache messages locally to reduce data transfer
-
-**Load Time Optimization:**
-- Geographically distributed caching networks (Slack's Flannel model)
-
-**Error Handling:**
-- Chat server failures: Service discovery reassigns clients
-- Message resend mechanism: Retry and queuing strategies
-
----
-
-## Key Design Tradeoffs
-
-| Decision | Tradeoff |
-|----------|----------|
-| **WebSocket over HTTP** | Persistent connection overhead vs. real-time capability |
-| **Local message IDs over global** | Simpler implementation vs. cross-shard ordering complexity |
-| **KV stores over relational DB** | Scalability and latency vs. consistency guarantees |
-| **Message copying for small groups** | Simplified sync logic vs. storage overhead |
-| **Heartbeat presence tracking** | Delayed offline detection vs. eliminated status flapping |
-
----
-
-## Step 5: Back-of-the-Envelope Math
-
-### Volumes and rates (chapter baseline, 50M DAU)
-
-```
-DAU:                50M
-Avg messages/user/day (active senders ~30% of DAU):
-                    50 messages / day (texting-heavy users)
-                    × 0.3 active senders
-                    ≈ 15 messages / DAU / day average
-Total messages/day: 50M × 15 = 750M / day
-                    = 7.5 × 10^8 / 86,400 ≈ 8,700 messages / s average
-Peak (5× avg):      ~43,500 messages / s
-
-Reads (sync, search, history scroll):
-  Heavy read traffic — every reconnect, every app open, every scroll
-  Conservative: 10× writes  ⇒  87K reads / s avg,  ~435K reads / s peak
-
-Concurrent connections:
-  ~10–20% of DAU are "online" at any moment
-  ⇒ 5–10M concurrent WebSocket connections
+  A->>CS: Send message (conversation_id, body, client_msg_id)
+  CS->>Chat: Forward with auth context
+  Chat->>DB: Write message, assign seq_no
+  DB-->>Chat: Write acknowledged
+  Chat-->>A: Sent tick
+  Chat->>Q: Publish fanout event
+  Q->>Fan: Consume event
+  Fan->>B: Push over live socket
+  B-->>Fan: Delivery ack
 ```
 
-### Industry scale (WhatsApp / Messenger / Discord) — for orientation
+Two details matter. First, the client sends a `client_msg_id` (a UUID) so retries are idempotent — a resend after a missed ack doesn't create a duplicate message. Second, the "sent" tick fires once the store durably has the write, not after fanout completes, since fanout latency shouldn't block the sender's UI.
 
-```
-WhatsApp (Meta quarterly disclosures, ~2023):
-  ~100B messages / day    ≈ 1.16 × 10^6 / s  avg
-  Peak during holidays:  ~2×  ≈ 2.3M / s
-  2B+ MAU
+### Storage for Message History and Multi-Device Sync
 
-Facebook Messenger (Meta engineering blog, ~2020):
-  ~17B real-time messages / day  ≈ 200K / s avg
-  Many more "non-real-time" via Stories, etc.
+Message history is write-heavy, append-mostly, and queried by range scan within a conversation — you rarely join across conversations. That matches a **wide-column store built on an LSM-tree** (the Cassandra/HBase/Bigtable family) better than a single relational database: LSM engines turn writes into cheap sequential appends, the data partitions naturally by conversation ID for shard-free horizontal scaling, and range scans within a partition are the storage engine's best case.
 
-Discord (Discord Engineering blog, 2022):
-  ~4B messages / day  ≈ 46K / s  avg  (then ~5–10× peak)
-
-Slack (SREcon 2023):
-  ~10B messages / quarter  ≈ ~1.3M / day  ≈ 15 / s avg
-  (Much lower message rate than consumer chat; collaboration, not conversation.)
-```
-
-### Connection math
-
-```
-Per-WebSocket memory:       ~10 KB  (kernel TCP + userspace app state)
-Concurrent connections:     5–10M
-Total connection memory:    50–100 GB
-
-Chat server sizing:
-  A modern chat server: ~100K–250K concurrent connections per node
-  (Erlang-based systems like WhatsApp push to 2M+ connections / node;
-   JVM/Go systems cap lower because GC and threads don't scale the same way)
-  ⇒ 5–10M connections ⇒ 20–100 chat server nodes
+```sql
+-- Partition key: conversation_id. Clustering key: seq_no (descending).
+CREATE TABLE messages_by_conversation (
+  conversation_id  BIGINT,
+  seq_no           BIGINT,
+  message_id       BIGINT,
+  sender_id        BIGINT,
+  body             TEXT,
+  sent_at          TIMESTAMP,
+  PRIMARY KEY (conversation_id, seq_no)
+) WITH CLUSTERING ORDER BY (seq_no DESC);
 ```
 
-### Storage math
+This makes "latest 50 messages" a single partition read and "everything after seq_no S" a bounded range scan, with no secondary index needed.
 
-```
-Per-message record:
-  message_id (8 B) + from (8 B) + to (8 B) + content (~200 B avg) +
-  created_at (8 B) + metadata (~50 B)  ≈ 300 B raw, ~150 B compressed
+Multi-device sync builds on the same sequence number: each device keeps a **per-device cursor** — the highest sequence number it has synced, per conversation — instead of tracking read-state per message per device. On reconnect, a device asks for everything after its cursor, and the server answers with the range scan above. A brand-new device simply starts its cursor at zero (or a bounded window) and backfills forward.
 
-750M messages / day × 300 B = 225 GB / day  =  82 TB / year
+**Worked example: cursor-based catch-up.** A user offline for 6 hours in an active group chat (400 messages sent in that window) reconnects and sends one request with its last `seq_no`. The server returns one bounded scan of up to 400 rows — cost proportional to missed messages, not to missed messages times devices times per-message read-state rows.
 
-After 5 years:
-  410 TB raw
-  With column-family compression (Cassandra): ~150 TB
+### Presence, Group Fanout Limits, and Offline Delivery
 
-If we add media (images, video):
-  Average media / message: 50 KB
-  750M × 50 KB = 37.5 TB / day   = 13.7 PB / year
-  This is the dominant cost; the chapter's text-only assumption is unrealistic for any production system.
+**Presence** runs on lightweight heartbeats: each client pings its connection server on an interval (30 seconds, from the estimate above), refreshing a TTL-based key (`user_id → last_seen_at`) that expires if not renewed. Presence changes are worth telling *someone*, not everyone — broadcasting every flip to a user's whole contact list doesn't scale, so fanout is scoped to users actively viewing that contact's profile or conversation, using the connection registry to find them.
 
-Hot retention (e.g., last 30 days in fast storage):
-  750M × 30 days × 300 B = 6.75 TB  — fits on a small cluster of SSDs
+```mermaid
+flowchart LR
+  HB["Client heartbeat"] --> Store["Presence store (TTL key)"]
+  Store --> Change{"Status changed?"}
+  Change -->|"yes"| Scoped["Fanout to active viewers only"]
+  Change -->|"no"| Noop["No fanout"]
 ```
 
-### Latency budget for message delivery
+**Group fanout limits** follow directly from the earlier scoping discussion: fanout-on-write stays cheap up to a few hundred members, since a few hundred registry lookups and socket pushes per message is bounded and fast. Past that, the same worker doing tens of thousands of lookups per message becomes a hot spot, so production systems cap eager push at a configured member-count threshold and fall back to pull plus batched, rate-limited notifications beyond it.
 
-```
-Click-to-render budget (one-on-one, both online):
+**Push notifications for offline users** are the fallback whenever the registry shows no live socket (including backgrounded mobile apps). The fanout worker hands off to a push gateway talking to Apple's APNs and Google's FCM, which queue and retry delivery independently of your own connection servers — a deliberately separate path, since push token formats, payload limits, and retry semantics differ entirely from a live socket write.
 
-  Client → LB → Chat Server (entry):       10–30 ms
-  ID generation:                            1–5 ms
-  Persist (sync queue + KV write):         10–30 ms
-  Recipient lookup (cache):                  1–3 ms
-  Forward to recipient chat server:        10–30 ms
-  Recipient WebSocket write + ack:          5–20 ms
-  Total server-side:                       40–120 ms
-  Network RTT client ↔ server:             20–100 ms (geo-dependent)
-  Total end-to-end:                        60–220 ms
+A brief note on **end-to-end encryption**: if required, the server can no longer read message bodies, which rules out server-side full-text search, content moderation, and rich link previews unless those move to the client or are dropped entirely. Adding a device also requires a key-distribution scheme (per-device keys, re-wrapping message keys for a newly trusted device) that meaningfully complicates the multi-device sync design above. E2EE is a legitimate requirement, but not a free add-on — it changes what the server is allowed to know.
 
-p99 SLO targets (industry standard):
-  WhatsApp:       < 100 ms median
-  Slack:          < 200 ms median
-  Discord voice:  < 50 ms (real-time media)
-  iMessage:       < 500 ms typical
-```
+## Trade-offs
 
-### Presence math
-
-```
-Heartbeat:           1 / 5 s   =  0.2 / s per online user
-Online users:        5M
-Heartbeats / s:      5M × 0.2 = 1M heartbeats / s  (cluster-wide)
-
-Each heartbeat:      small write to presence service
-                     ⇒ 1M QPS is significant — needs sharded presence KV
-                     ⇒ batch heartbeats in 1-second windows to drop to 5M QPS / 5 = manageable
-
-Status change fanout (user goes online):
-  Friends of that user: ~150 (median)
-  Status events to push: 150 × (5M / presence_change_rate) ≈ 750K / s aggregate
-  This is bounded; a status change happens at most a few times per day per user.
-```
-
-### Throughput ladder
-
-```
-At 50M DAU (chapter):
-  Chat servers:   50–100 nodes
-  Presence:       20–50 nodes
-  KV store:       10–20 nodes per cluster × 3 replicas = 30–60 nodes
-  API tier:       20–50 nodes
-  Total compute:  ~150 nodes
-
-At 1B DAU (WhatsApp / Messenger):
-  Chat servers:   1,000–5,000 nodes (or ~500 Erlang nodes if BEAM-based)
-  Presence:       200–500 nodes
-  KV store:       100s of nodes per cluster, multiple clusters
-  Total compute:  ~5,000–20,000 nodes
-```
-
----
-
-## Step 6: ASCII Architecture Diagrams
-
-### 6.1 — End-to-end chat system (logical)
-
-```
-   ┌────────────────────────┐
-   │   Clients              │
-   │  (mobile / web)        │
-   └────────────┬───────────┘
-                │  WebSocket / REST
-                ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                    Load Balancer                         │
-   └────────────────────────┬─────────────────────────────────┘
-                            ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │   Stateless API Tier    (login, profile, group mgmt)     │
-   └──────┬──────────────────────────┬────────────────────────┘
-          │                          │
-          │                          │  (service discovery:
-          │                          │   Zookeeper / etcd)
-          ▼                          ▼
-   ┌────────────────────────┐  ┌────────────────────────────┐
-   │   Chat Servers         │  │   Presence Servers         │
-   │   (stateful, sticky    │  │   (stateful, sticky)       │
-   │    WebSocket)          │  │                            │
-   └──┬────────────┬────────┘  └─────────────┬──────────────┘
-      │            │                          │
-      │            │  (sync queue / Kafka)    │
-      │            ▼                          ▼
-      │   ┌────────────────────────────────────────────┐
-      │   │  Message Sync Queue  │  Presence Service   │
-      │   │  (Kafka per region)  │  (Redis / ScyllaDB) │
-      │   └────────────┬────────┴─────────┬────────────┘
-      │                │                  │
-      │                ▼                  │
-      │   ┌──────────────────────────────────────┐
-      │   │      KV Store (Cassandra / HBase)    │
-      │   │      - message_id → message blob     │
-      │   │      - user_id → recent messages     │
-      │   └──────────────────────────────────────┘
-      │
-      ▼
-   ┌────────────────────────────────────────────┐
-   │  Push Notification Providers               │
-   │  (APNs / FCM) — used when recipient offline│
-   └────────────────────────────────────────────┘
-```
-
-### 6.2 — Sequence: 1:1 message, both users online
-
-```
-   Alice    ChatSrv-1    IDGen    SyncQ    KVStore    ChatSrv-2    Bob
-     │          │          │        │         │           │          │
-     │  WS send │          │        │         │           │          │
-     │─────────►│          │        │         │           │          │
-     │          │ alloc    │        │         │           │          │
-     │          │─────────►│        │         │           │          │
-     │          │ m_id=42  │        │         │           │          │
-     │          │◄─────────│        │         │           │          │
-     │          │ produce  │        │         │           │          │
-     │          │──────────────────►│         │           │          │
-     │          │ persist (m_id, from, to, body)            │          │
-     │          │────────────────────────────►│           │          │
-     │          │ ack     │        │         │           │          │
-     │          │◄────────────────────────────│           │          │
-     │  ack     │          │        │         │           │          │
-     │◄─────────│          │        │         │           │          │
-     │          │          │        │         │ route to Bob           │
-     │          │          │        │         │──────────►│          │
-     │          │          │        │         │           │ WS push  │
-     │          │          │        │         │           │─────────►│
-     │          │          │        │         │           │          │
-     │          │          │        │         │           │  ack     │
-     │          │          │        │         │           │◄─────────│
-     │          │          │        │         │  delivery │          │
-     │          │          │        │         │  ack      │          │
-     │          │          │        │         │◄──────────│          │
-```
-
-### 6.3 — Sequence: multi-device sync on reconnect
-
-```
-   Phone-A    Phone-B    ChatSrv    KVStore     Presence
-     │           │          │          │            │
-     │           │          │          │            │ (Bob reconnects Phone-B)
-     │           │          │          │            │
-     │           │ WS open  │          │            │
-     │           │─────────►│          │            │
-     │           │          │ GET max_message_id for Bob              │
-     │           │          │───────────────────────►              │
-     │           │          │◄────────────────────── │              │
-     │           │ 42       │          │            │
-     │           │◄─────────│          │            │
-     │           │          │ LIST messages where id > 42            │
-     │           │          │───────────────────────►              │
-     │           │          │ [m_43, m_44, m_45]     │              │
-     │           │          │◄────────────────────── │              │
-     │           │ deliver m_43..m_45             │              │
-     │           │◄─────────│          │            │
-     │           │ update cur_max = 45             │              │
-     │           │          │          │            │
-     │           │          │          │  (Phone-A is also online; both devices have separate cursors)
-     │ (later)   │          │          │            │
-     │ WS open   │          │          │            │
-     │──────────►│          │          │            │
-     │          │ GET max  │          │            │
-     │          │───────────────────────►              │
-     │          │◄────────────────────── │              │
-     │ 45       │          │          │            │
-     │◄─────────│          │          │            │
-     │          │ LIST id > 45                       │
-     │          │───────────────────────►              │
-     │          │ (none)  │          │            │
-     │◄─────────│          │          │            │
-```
-
-### 6.4 — Group chat fan-out (small groups ≤ 100)
-
-```
-   Sender    ChatSrv    SyncQ (group)   Worker   N recipient inboxes
-     │          │            │             │              │
-     │ WS send  │            │             │              │
-     │─────────►│            │             │              │
-     │          │ alloc id   │             │              │
-     │          │ produce (channel_id=g7, m_id, body)        │
-     │          │───────────►│             │              │
-     │ ack      │            │             │              │
-     │◄─────────│            │             │              │
-     │          │            │ consume     │              │
-     │          │            │────────────►│              │
-     │          │            │             │ For each member u in g7:
-     │          │            │             │   write (u, g7, m_id) → u's inbox
-     │          │            │             │──────────────►
-     │          │            │             │  (per-recipient inbox row)
-     │          │            │             │
-     │          │            │             │  Recipient devices pull their inbox,
-     │          │            │             │  see new (g7, m_id), fetch body, render.
-```
-
----
-
-## Step 7: Trade-off Tables
-
-### 7.1 — Real-time transport comparison
-
-| Mechanism | Latency | Server cost | Client battery | Failure mode | Best fit |
-|---|---|---|---|---|---|
-| **WebSocket** | < 100 ms | High (persistent) | Medium | Server stickiness required | Default for chat |
-| **Long polling** | 1–5 s | Medium | Medium | Server can't detect drop | Legacy HTTP-only |
-| **Server-Sent Events** | < 1 s | Medium | Low | One-way only | Notifications, read-only streams |
-| **MQTT** | < 100 ms | Medium | Very low | Broker SPOF | IoT, mobile-optimized |
-| **gRPC streams** | < 100 ms | Medium | Medium | HTTP/2 required | Service-to-service |
-| **Polling** | 1–30 s | High (waste) | High | Wasteful | None — avoid |
-
-### 7.2 — Message ID generation
-
-| Approach | Uniqueness | Sortable by time | Complexity | Cross-shard order |
-|---|---|---|---|---|
-| **Auto-increment DB** | Strict | Yes | Low | Single source |
-| **UUIDv4** | Probabilistic (~10⁻³⁶ collision) | No | Low | None |
-| **UUIDv7** | Probabilistic | Yes (timestamp prefix) | Low | Approximate |
-| **Snowflake (Twitter)** | Strict (10-bit machine + 12-bit seq) | Yes | Medium | Approximate |
-| **Local per-channel sequence** | Per-channel | Yes (within channel) | Very low | Strictly within channel |
-| **Hybrid (channel_id, local_seq)** | Per-channel strict | Yes (within channel) | Very low | Per-channel |
-| **Logical clock (Lamport)** | Strict per-process | No natural time order | Medium | Strict total order if sync |
-
-### 7.3 — Chat history storage
-
-| Backend | Read latency | Write latency | Horizontal scale | Best fit |
-|---|---|---|---|---|
-| **Cassandra** | Low (partition key) | Very low | Native (consistent hashing) | Wide-row per user |
-| **HBase** | Low (region server) | Low | Native (regions) | High-throughput append |
-| **DynamoDB** | Single-digit ms | Single-digit ms | Native | AWS-native |
-| **FoundationDB** | Low (record layer) | Low | Native | Strong-consistency needs |
-| **PostgreSQL + partitioning** | Medium (with btree) | Medium | Manual sharding | Small scale, ACID needs |
-| **MongoDB** | Medium | Medium | Native sharding | Mixed workloads |
-
-### 7.4 — Presence representation
-
-| Model | Storage | Update cost | Read cost | Best fit |
-|---|---|---|---|---|
-| **Heartbeat (last_active_at)** | KV TTL | Low per heartbeat | 1 read | Default |
-| **Explicit state (online/away/DND)** | Per-user state | 1 write per state change | 1 read | Status-as-product |
-| **Derived (connection count > 0)** | Connection registry | Per-connect/disconnect | Aggregate read | Large fleets |
-| **Hybrid (state + heartbeat)** | Both | Both | Both | Most production systems |
-
----
-
-## Step 8: Real-World Case Studies
-
-### 8.1 — WhatsApp (Erlang, ~2B MAU)
-
-WhatsApp is the canonical case study in chat architecture:
-
-- **Erlang/BEAM runtime.** WhatsApp chose Erlang because its actor model and lightweight processes map directly to "one process per connection." A single server can hold ~2M concurrent connections.
-- **End-to-end encryption** using the Signal protocol since 2016. Messages are encrypted on the client; the server is a dumb pipe. This means the server **cannot** do server-side search, ranking, or rich features on message contents.
-- **Message protocol: FunXMPP** (custom XMPP variant). Stanzas carry messages, presence, ack; routing is via phone number, not username.
-- **Per-country sharding.** Each user's "home" region is one shard; messages stay within that shard as much as possible. Cross-region messages use a smaller inter-region path.
-- **Scale disclosures (2017 onward):** 1B+ MAU served by ~50 chat server engineers (one of the lowest engineer-per-user ratios in tech); at acquisition by Meta, WhatsApp was doing ~60B messages/day with a few hundred servers.
-
-### 8.2 — Discord (Cassandra, trillions of messages)
-
-Discord Engineering blog (2017–2023) is one of the richest public sources for chat architecture.
-
-- **Cassandra wide-row pattern** for message storage. Each channel is a partition; messages are columns ordered by `message_id` (a Snowflake). A single Cassandra row can hold billions of messages.
-- **"Trillions of messages" milestone (2022).** Storage grew from 100B → 1T → several T messages over a few years.
-- **Cassandra compaction pain.** Discord went through multiple compaction strategy migrations as their data grew; eventually moved to **incremental compaction** to reduce write amplification.
-- **Frontend cache tier (Redis) + ScyllaDB hot tier** for sub-millisecond reads of recent messages, with Cassandra as the durable backend.
-- **Gateway servers** maintain WebSocket connections to clients. Discord operates ~1,000 gateway nodes to handle millions of concurrent connections.
-- **Voice** is a separate system (WebRTC + selective forwarding units); voice gateway and chat gateway are independently scaled.
-
-### 8.3 — Slack (WebSocket fanout, Flannel)
-
-From Slack Engineering blog:
-
-- **WebSocket-based real-time messaging.** Slack uses its own RTM (Real Time Messaging) protocol plus the newer Events API over WebSocket.
-- **Server-side message fanout:** when a message is posted to a channel, the chat server publishes it to a fanout service that delivers to all online members.
-- **Flannel** (Slack's edge network) caches recent message history per team near users, reducing load times for mobile clients.
-- **Channel-based sharding** for very large workspaces — a "shared channel" model allows cross-workspace messages with explicit federation.
-- **Search:** Slack runs a separate search pipeline that crawls the message store and indexes into Elasticsearch. Search is async; messages are searchable within seconds of being sent.
-
-### 8.4 — Signal protocol (the E2E encryption standard)
-
-The Signal protocol is used by WhatsApp, Signal, Facebook Messenger's "Secret Conversations," and others.
-
-- **Double Ratchet Algorithm:** combines a Diffie-Hellman ratchet and a symmetric-key ratchet to provide:
-  - **Forward secrecy** — compromising a current key doesn't reveal past messages.
-  - **Post-compromise security** — keys heal over time after a compromise.
-- **X3DH key agreement** establishes the first session between two users when one may be offline.
-- **Sealed sender** (2018) hides the sender's identity from the server in addition to the message content.
-- **Why it matters for design:** the chat server can't index, search, or rank encrypted message bodies. Server-side features have to work on metadata (who, when, group membership) only.
-
-### 8.5 — Telegram (MTProto)
-
-Telegram's protocol — MTProto — is custom and controversial:
-
-- **MTProto mobile protocol** uses authenticated encryption with a custom handshake. Critiqued by cryptographers for years; Telegram eventually added end-to-end "Secret Chats" using a different scheme.
-- **Server-client model:** messages are stored server-side in Telegram's cloud; cloud chats are not E2E by default. Secret Chats are E2E.
-- **Supergroups up to 200,000 members** — the chapter's 100-member limit is for illustration; production systems support much larger groups with a different fanout model (fan-out-on-read for the membership list).
-- **Channels** are one-to-many broadcast: 1 message in, millions of subscribers out. Implemented as a fan-out-on-write with subscriber-cache TTLs.
-
-### 8.6 — Facebook Messenger architecture (HBase)
-
-From Meta engineering disclosures:
-
-- **HBase** as the message store (wide-row per thread). Threads are partition keys; messages within a thread are columns sorted by `message_id`.
-- **TAO** for graph storage (friend / conversation metadata).
-- **Iris** as the Messenger chat service: handles WebSocket connections, message routing, presence.
-- **Migration history:** Messenger started on a Node.js / MySQL stack, migrated to HBase for scale, then to TAO-backed graph + HBase messages.
-- **Real-time path:** message → Iris → presence lookup → forward to recipient's gateway; offline path → store in HBase + send push notification.
-
----
-
-## Step 9: Common Pitfalls and Failure Modes
-
-### 9.1 — WebSocket server stickiness loss on deploys
-
-Symptom: every deploy breaks 10% of active connections; users see "reconnecting."
-
-Cause: clients connect to a chat server but the server is killed mid-deploy; clients fall back to reconnecting but service discovery sends them somewhere else.
-
-Fix: drain connections before deploy (stop accepting new ones, send a "go away" frame, let clients reconnect to a fresh node). Use a connection registry so other services know which node holds which connection. Never fail-over the connection mid-message — wait for the message to ack first.
-
-### 9.2 — Sticky sessions under uneven load
-
-Symptom: one chat server has 50K connections; another has 5K. The busy one is at 95% CPU.
-
-Cause: client discovery picks the first available server; long-lived sessions mean imbalance persists for hours.
-
-Fix: **consistent hashing** with virtual nodes — distribute users uniformly by `hash(user_id) mod N` where N adapts to capacity. Implement a "rebalance" tool that nudges users to different nodes during low-traffic windows.
-
-### 9.3 — Message ordering breaks under retries
-
-Symptom: messages appear out of order on the recipient's screen — "yes" arrives after "yes no".
-
-Cause: server retries messages that "failed to ack" but the original was actually delivered. Client receives both, displays in order received.
-
-Fix: assign each message a per-conversation monotonic ID; client deduplicates and orders by ID. The chapter's "local sequence number per channel" handles this cleanly. Even with retries, the client only renders by ID, not by arrival order.
-
-### 9.4 — Push notification storm from a viral group
-
-Symptom: a 500-member group suddenly bursts to 50K members; every member gets a push; APNs/FCM starts throttling.
-
-Cause: chapter-style "send push to every recipient" doesn't account for group size or recipient availability.
-
-Fix: aggregate pushes — if a recipient has 5 unread messages from the same sender/group in 30 s, send one push with a count. Detect recipient online state first; push only to offline recipients.
-
-### 9.5 — Heartbeat / presence flapping
-
-Symptom: a user's status flickers online/offline every few minutes; friends see "unstable" indicator.
-
-Cause: aggressive heartbeat threshold (e.g., 5 s) combined with brief network blips.
-
-Fix: chapter's 30-second threshold is a reasonable starting point. Add **hysteresis**: require 2 consecutive missed heartbeats to mark offline; require an explicit reconnect to mark online after a brief disconnect. Avoid recording "last_active_at" on heartbeat — only on real activity.
-
-### 9.6 — Media messages blow up storage and bandwidth
-
-Symptom: a chat app that "only does text" gets image / video support and storage triples in a week.
-
-Cause: media is 1,000× larger than text. KV stores and chat servers weren't sized for it.
-
-Fix: media goes to **object storage** (S3) with CDN in front; chat metadata holds only URLs. Compress images server-side; transcode videos to multiple bitrates. Apply per-conversation media size limits.
-
-### 9.7 — Replay attacks on reconnect
-
-Symptom: after a reconnect, a client receives messages it already saw.
-
-Cause: the server's "last delivered" pointer is stale; client receives duplicates.
-
-Fix: client tracks `cur_max_message_id` (per device, as in the chapter). Server returns only `id > cur_max`. Combined with idempotent message IDs, duplicates are harmless.
-
-### 9.8 — Time bombs in the message store
-
-Symptom: storage grows linearly forever; "permanent history" turns into a 50 PB problem.
-
-Cause: chat history is treated as free; nobody owns retention.
-
-Fix: explicit retention policy (typ. indefinite for 1:1, configurable for groups). Implement a background job that ages out media older than N years (keep text). Compress old messages. Track PII separately for GDPR/CCPA erasure.
-
-### 9.9 — Group fanout O(N²) blowup
-
-Symptom: a group of 1,000 users has 1M inbox writes for a single message.
-
-Cause: chapter-style "copy to each recipient's inbox" doesn't scale beyond ~100.
-
-Fix: large groups use **fan-out-on-read** — write the message once to the channel; recipients query the channel on connect / refresh. Materialized views / indexes maintained per recipient only for active recipients.
-
----
-
-## Step 10: Interview Q&A
-
-### Q1. "Why WebSocket and not HTTP/2 streams or gRPC?"
-
-**Answer sketch:**
-WebSocket is the simplest standard that gives bidirectional, low-overhead messaging over port 443 (firewall-friendly). HTTP/2 streams work but require HTTP/2 throughout the stack and client support. gRPC streams are great for service-to-service but cumbersome for browser clients (needs grpc-web). For chat, **WebSocket for the client-server path** + **gRPC for service-to-service** is a common combination.
-
-### Q2. "How do you make sure a message reaches every device?"
-
-**Answer sketch:**
-Each device tracks `cur_max_message_id` for the conversations it cares about. On reconnect (or via a long-lived WebSocket subscription), it pulls all messages with `id > cur_max`. The server's responsibility is to make sure the message is **persisted** and **addressable** by ID — not to guarantee every device received it in real time. This model is naturally multi-device and handles intermittent connectivity gracefully.
-
-### Q3. "How do you scale WebSocket connections beyond a single server?"
-
-**Answer sketch:**
-Three things:
-1. **Stateful chat servers with sticky routing** — a user always lands on the same server (by consistent hashing on user_id) for as long as that server is alive.
-2. **Service discovery** (Zookeeper, etcd) tracks which server holds which user; clients query it on login.
-3. **Inter-server fanout** — when user A's chat server needs to send to user B, it looks up B's server in the registry and forwards. If B is offline, B's server persists to B's inbox; if B is online, it pushes directly.
-
-Add a rebalancing tool that, during low-traffic, drains users off overloaded servers.
-
-### Q4. "Walk me through message persistence. Why Cassandra, not Postgres?"
-
-**Answer sketch:**
-Cassandra's wide-row model maps directly to "messages in a conversation": partition key = channel_id, clustering key = message_id. A single read returns the last N messages in time order, in a single round trip. Postgres can do this with `(channel_id, message_id)` indexes, but write amplification and index size grow painfully past ~100M rows. Cassandra was built for this pattern: append-mostly, time-series, hot recent + cold old, horizontal scale via consistent hashing. Discord, Messenger, and Instagram all made similar choices for the same reason.
-
-### Q5. "How does end-to-end encryption change the design?"
-
-**Answer sketch:**
-Three big changes:
-1. **Server is a dumb pipe.** It sees ciphertext only. Server-side search, ranking, and link previews become impossible on encrypted content.
-2. **Key management is client-side.** Each device must hold the user's identity key; new devices need a key-exchange flow (Signal's X3DH).
-3. **Group keys are harder.** Each group member needs the group key; adding/removing members requires a re-keying round (Sender Keys in Signal, asymmetric for very large groups).
-
-The trade-off is privacy vs features. WhatsApp picked E2E by default and lost search; Messenger kept server-side features and offered E2E as an opt-in ("Secret Conversations").
-
-### Q6. "How do you 10× to 500M DAU?"
-
-**Answer sketch:**
-Same architecture; bigger numbers. Key adjustments:
-- **Connection density per server** — if you started at 100K connections/server, push to 250K (depends on runtime; Erlang can do millions). Otherwise add more chat server nodes.
-- **Sync queue** — scale Kafka horizontally by adding partitions; rebalance by `user_id` hash.
-- **KV store** — Cassandra scales horizontally but compaction and repair become operations concerns; budget for ongoing ops.
-- **Multi-region** — pick a region per user (home region); cross-region messaging uses a separate queue; presence is per-region.
-- **Push notification budget** — APNs/FCM costs scale linearly; renegotiate contracts and use batching aggressively.
-
-Architecturally the design holds. Operationally it's a much bigger team.
-
-### Q7. "What if we go global?"
-
-**Answer sketch:**
-Three patterns:
-1. **Home region per user.** Each user is anchored to one region. Messages from A (US) to B (EU) traverse US→EU inter-region path. Latency: 100–300 ms cross-region; 50 ms intra-region.
-2. **Active-active with CRDTs.** Both regions accept writes; conflicts resolved by message timestamp + ID. Complicated; rarely worth it for chat.
-3. **Edge gateways.** The connection layer runs in many PoPs (Cloudflare, AWS Local Zones); chat servers and storage stay in fewer regions. Reduces client-to-server latency without multi-region storage complexity.
-
-Most production chat systems use (1) + (3) — home-region storage + edge gateways for connection locality.
-
-### Q8. "How do you test chat at scale?"
-
-**Answer sketch:**
-Three layers:
-1. **Unit tests** for protocol / state machines (reconnect, dedup, ordering).
-2. **Integration tests** with a real chat server + a fake client that opens thousands of WebSocket connections; assert message delivery, ordering, ack timing.
-3. **Load tests** using tools like **k6**, **wrk**, or **Artillery** with WebSocket support. Target: 1M concurrent connections from a single load generator box using many file descriptors. Measure: p50/p99 latency, message loss, reconnection time after server kill.
-
-Chaos testing: kill chat servers mid-test; verify that other servers pick up the load, clients reconnect, no messages lost.
-
----
-
-## Step 11: Glossary
-
-| Term | Definition | Common misconception |
+| Dimension | Fanout-on-write (push) | Fanout-on-read (pull) |
 |---|---|---|
-| **WebSocket** | Bidirectional persistent connection over TCP, started as an HTTP upgrade. | "Replaces HTTP." WebSocket is layered on top of HTTP and shares port 443; it's a protocol for a specific use case. |
-| **Long Polling** | Client holds an HTTP request open until the server has data or times out. | "Same as WebSocket." Long polling is request-response with extended timeouts; it doesn't push without a subsequent request. |
-| **MQTT** | Lightweight pub/sub protocol designed for constrained devices. | "Required for chat." It's optional — useful for IoT but most chat uses raw WebSocket. |
-| **Erlang / BEAM** | Runtime with lightweight processes and native support for millions of concurrent connections. | "Required for chat." Only WhatsApp-scale really needs it; most chat systems run fine on Go or JVM. |
-| **Snowflake ID** | A 64-bit time-sortable ID (timestamp + machine + sequence). | "Globally unique forever." Unique in practice at the resolution of milliseconds; collisions require deliberate engineering. |
-| **Signal Protocol** | E2E encryption protocol providing forward secrecy and post-compromise security. | "Encryption only." It's a protocol family — X3DH, Double Ratchet, Sesame — not just an algorithm. |
-| **Presence** | Real-time online/offline state for users. | "Always accurate." Presence is eventually consistent; flapping and brief disconnects are normal. |
-| **Sticky Session** | Routing a client to the same server across requests. | "Same as affinity." Sticky specifically means "same server for the duration of a WebSocket connection"; affinity is a broader term. |
-| **Inbox Pattern** | Each recipient has a per-device or per-user inbox of message IDs to consume. | "Solves everything." Simplifies sync but introduces duplication and invalidation cost for group edits/deletes. |
-| **Fan-out Service** | Component that delivers a single message to all recipients of a group or channel. | "Cheap at scale." A 100K-member group with chapter-style fanout = 100K writes per message; use fan-out-on-read for large groups. |
-| **Group Channel** | A persistent logical room identified by `channel_id` that contains ordered messages. | "Same as a thread." In some products yes, in others channels are top-level and threads are sub-channels. |
-| **Idempotency** | A property that processing the same message twice yields the same result as processing it once. | "Free." Idempotency requires either deterministic operations or external dedup state. |
-| **TAO** | Facebook's distributed data store optimized for the social graph. | "Publicly available." Bespoke Facebook infrastructure. |
+| Best fit | 1:1 and small/medium groups | Large broadcast channels |
+| Delivery latency | Low — pushed immediately | Higher — depends on poll/pull timing |
+| Write-time cost | O(members) per message | O(1) per message |
+| Read-time cost | ~O(1), already pushed | O(missed messages) per catch-up |
+| Failure mode at load | Thundering herd on huge groups | Stale reads if pull interval too long |
+
+| Connection transport | Latency | Complexity | Notes |
+|---|---|---|---|
+| WebSocket | Lowest, full duplex | Moderate — needs sticky registry | Standard choice for chat |
+| Long polling | Moderate, extra round trips | Low, plain HTTP | Fallback for restrictive networks |
+| Server-Sent Events | Low, push-only | Low | No native client-to-server channel |
+
+| Storage engine | Write throughput | Query flexibility | Ops burden |
+|---|---|---|---|
+| Wide-column / LSM | Very high, sequential appends | Narrow — partition + range scan | Moderate — compaction, repair |
+| Relational, single primary | Limited by one writer | Rich — joins, ad hoc queries | Low at small scale, hard to shard later |
+| Document store | High | Flexible schema, moderate power | Moderate |
+
+The theme across all three: chat trades query flexibility and simplicity for write throughput and horizontal scale, because the workload is overwhelmingly write-heavy and partitions naturally by conversation.
+
+## Failure Modes and Pitfalls
+
+**Treating the connection layer as stateless.** Drawing connection servers behind a plain round-robin balancer with no registry leaves you unable to explain how a message finds a specific socket. Connection servers are stateful; the registry is not optional.
+
+**Reconnect storms.** When a connection server or zone goes down, every client it held reconnects near-simultaneously. Without jittered backoff, the newly-targeted servers get hit with a self-inflicted spike that can cascade.
+
+**Fanout-on-write assumed to scale everywhere.** Teams ship 1:1 chat, then bolt groups onto the same eager-push path, and discover in production that one message to a 100,000-member channel knocks over the fanout tier.
+
+**Double delivery from naive retries.** Without a stable `client_msg_id` (or idempotent fanout pushes), users see duplicate messages on retry.
+
+**Clock-based ordering.** Server timestamps alone break under clock skew and near-simultaneous sends. Order by conversation-scoped sequence number; keep timestamps as metadata only.
+
+**Presence treated as a delivery guarantee.** Presence is stale by up to a heartbeat interval. Skipping the push-notification fallback because "presence says online" silently drops messages when a socket died just after the last heartbeat.
+
+**Unbounded history queries.** "Load all messages" without pagination by sequence number works in a 50-message demo and falls over on a 200,000-message conversation.
+
+**No backpressure on the fanout queue.** Without backpressure or dead-lettering, a slow patch of consumers (a push-provider outage, say) causes unbounded queue growth instead of graceful degradation.
+
+## Real-World Systems
+
+WhatsApp is a widely cited example of using Erlang/OTP for its connection tier, since the BEAM VM's lightweight process model made holding millions of concurrent connections per machine practical without one OS thread per connection.
+
+Discord has published on its message-storage evolution — from MongoDB to Cassandra and later a customized approach — as volume grew into the hundreds of billions of messages, citing the mismatch between document/relational query patterns and the append-heavy, partition-by-channel access pattern chat naturally has.
+
+Slack has written about a WebSocket-based Gateway tier in front of a channel-server abstraction, plus the operational challenge of running presence and typing indicators at organization scale without that "soft" traffic crowding out actual message delivery capacity.
+
+Signal's publicly documented protocol is the canonical reference for E2EE messaging — its double-ratchet key management is the standard answer to rotating encryption keys per message while tolerating out-of-order delivery, directly relevant to the E2EE trade-offs above.
+
+Meta has published on presence infrastructure at social-graph scale, explaining why naively notifying a user's entire friend list on every status change doesn't work, and why scoping updates to actively-viewing clients is necessary instead.
+
+## Interview Q&A
+
+**Q: How would the design change for a 100,000-member group versus a 20-member group?**
+For 20, plain fanout-on-write is fine — a handful of registry lookups and pushes per message. For 100,000, switch to fanout-on-read: store once, let members pull via their cursor, and use batched rate-limited push instead of synchronous fanout to every socket.
+
+**Q: How do you guarantee a message isn't lost if the connection server crashes right after receiving it?**
+Only ack "sent" once the message store durably has the write, not when the connection server merely received the bytes. If it crashes first, the client's retry (with its `client_msg_id`) safely resends without duplicating.
+
+**Q: Why not a relational database with a single writer for message history?**
+A single writer caps throughput at what one machine can sustain and forces painful manual sharding later. A wide-column store partitioned by conversation ID scales writes linearly with node count from day one.
+
+**Q: How does multi-device sync avoid re-sending every message to every device on reconnect?**
+Each device tracks its own last-synced sequence number per conversation and asks only for messages after that cursor — a bounded range scan, not a full history replay.
+
+**Q: What's the difference between "delivered" and "read" receipts?**
+"Delivered" is a transport-layer fact — the message reached a live socket or push landed. "Read" is a client-reported event, batched and written back explicitly, and inherently less reliable since it depends on client behavior and privacy settings.
+
+**Q: How do you add typing indicators without hurting message delivery latency?**
+Route them through the same connection layer but as fire-and-forget, non-durable events, never through the guaranteed-delivery queue — losing a typing indicator costs nothing, but delaying a real message for one is unacceptable.
+
+**Q: Why a queue between "message stored" and "fanout," instead of fanning out synchronously?**
+Synchronous fanout ties the sender's ack latency to however long delivery to every recipient takes, which is highly variable for groups. A queue lets you ack immediately on storage success and lets fanout retry and backpressure independently.
+
+**Q: How would you support search over message history if the system is end-to-end encrypted?**
+Mostly you can't, server-side, since the server never sees plaintext. Realistic options are client-side, on-device indexing or encrypted search schemes with meaningfully weaker guarantees — a genuine open trade-off, not a solved problem.
+
+## Glossary
+
+| Term | Common misconception | Precise definition |
+|---|---|---|
+| Fanout | Means broadcasting to everyone in the system | Delivering one produced message to the specific set of recipients subscribed to that conversation or channel |
+| WebSocket | A special kind of HTTP request | A persistent, full-duplex protocol starting with an HTTP upgrade handshake, then carrying independent bidirectional frames |
+| Presence | Always accurate in real time | A best-effort, heartbeat-derived, TTL-based approximation, stale by up to one heartbeat interval |
+| LSM-tree | Just another name for a B-tree index | A storage engine that buffers writes in memory and flushes sorted immutable files, trading read amplification for high sequential write throughput |
+| Sequence number | Same thing as a timestamp | A monotonically increasing integer scoped to one conversation, giving stable order independent of clock skew |
+| Idempotency key | Only needed for payment APIs | A client-supplied unique ID letting the server recognize and ignore a duplicate retry of the same operation |
+| Connection registry | The same thing as a load balancer | A lookup mapping a user/device to the specific stateful server currently holding their live connection |
+| Backpressure | Just means the queue is full | A control mechanism where a slower consumer signals an upstream producer to slow down, preventing unbounded growth |
+| Sync cursor | A UI scrollbar position | A per-device pointer to the last successfully synced sequence number in a conversation, used to resume after disconnect |
+| Push notification | The same channel as in-app delivery | An OS-level, third-party-mediated (APNs/FCM) mechanism used specifically when no live app connection exists |
+
+## Further Reading
+
+- [Discord Engineering: How Discord Stores Trillions of Messages](https://discord.com/blog/how-discord-stores-trillions-of-messages) — a real account of message storage evolution as write volume grew, directly relevant to the storage deep dive.
+- [Discord Engineering: How Discord Stores Billions of Messages](https://discord.com/blog/how-discord-stores-billions-of-messages) — the earlier post in the series, useful for the initial relational-to-wide-column rationale.
+- [Signal Protocol Documentation](https://signal.org/docs/) — the canonical public spec for the Double Ratchet algorithm underlying modern E2EE messaging.
+- [RFC 6455: The WebSocket Protocol](https://www.rfc-editor.org/rfc/rfc6455) — the protocol spec itself, useful for understanding the handshake and framing underneath the abstraction.
+- [Apache Cassandra Documentation: Data Modeling](https://cassandra.apache.org/doc/latest/cassandra/data_modeling/index.html) — official guidance on partition-key and clustering-key design, the basis for the schema used here.
+- [Meta Engineering: Building Facebook Messenger](https://engineering.fb.com/2011/04/26/mobile/building-facebook-messenger/) — an early, widely cited public account of a large-scale chat system's design evolution.
+- [Firebase Cloud Messaging: Architecture Overview](https://firebase.google.com/docs/cloud-messaging/fcm-architecture) — official docs on push delivery to offline devices, relevant to the offline-delivery deep dive.

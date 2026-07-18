@@ -1,471 +1,278 @@
 # Distributed Email Service
 
-## Background: Email Protocols
+## The Problem
 
-- **SMTP (Simple Mail Transfer Protocol):** the standard for **sending** mail from one server to another.
-- **POP (Post Office Protocol):** downloads email to a single device and typically removes it from the server. No good multi-device support.
-- **IMAP (Internet Message Access Protocol):** standard for a mail client **retrieving** mail; the message stays on the server and syncs across multiple devices. Preferred for modern multi-device use.
-- **HTTPS:** not strictly a mail protocol, but commonly used by webmail clients to talk to their own mail servers (e.g., Gmail's web interface).
-- **DNS / MX records:** a sending server looks up the recipient domain's **MX (Mail Exchanger)** record to find the destination mail server.
+You're asked to design something like Outlook.com or ProtonMail: a webmail service letting tens of millions of people send, receive, search, and organize email from a browser or native client. On its face this looks like a CRUD app with a fancy UI — messages are just documents with a sender, recipients, a subject, a body, and maybe attachments. The reality is that email is one of the few systems in a modern stack that still has to speak a 1980s wire protocol to strangers on the open internet, survive being targeted by every spam and phishing operation on the planet, and guarantee that a bank statement your user expects actually shows up in their inbox rather than silently vanishing into a spam folder.
 
-## Step 1: Understand the Problem and Establish Design Scope
+The genuinely hard part isn't storing messages — it's everything around the edges. Outbound, you have to convince Gmail, Yahoo, and every corporate gateway that your traffic is legitimate, or password resets get shadow-dropped with no error anywhere. Inbound, you accept mail from anyone, at any volume, including attackers smuggling malware or phishing links past your filters, while still delivering legitimate mail with sub-minute latency. Once a message lands, you need instant full-text search across mailboxes holding hundreds of thousands of messages, threaded conversation views, real-time push to multiple devices, and multi-year retention — all while keeping storage costs sane, since bodies and attachments grow monotonically and are almost never deleted.
 
-### Functional Requirements
-- Send and receive emails
-- Fetch all emails (folder/label listing)
-- Filter emails by read/unread status
-- Search emails by subject, sender, and body
-- Anti-spam and anti-virus
-- Support web and mobile clients
+The interview version of this problem is: design a system that behaves correctly under adversarial conditions on both sides of the pipe, at a scale where naive per-message database writes collapse. That combination — protocol legacy, trust systems you don't control, and enormous long-tail storage — is what makes this genuinely different from a typical social app.
 
-### Non-Functional Requirements
-- **Reliability:** do not lose email data
-- **Availability:** email + attachments highly available
-- **Scalability:** performance does not degrade as users/emails grow
-- **Flexibility & extensibility:** room for custom protocols/features
+## Requirements and Scope
 
-### Scale Estimation
-- **1 billion users**
-- Outgoing emails QPS ≈ (1B users × ~10 sent/day) / 10^5 sec ≈ **100,000+ QPS**
-- Metadata read QPS is much higher (clients poll/list frequently)
-- Average email metadata ~50 KB, attachment ~500 KB; storage grows to **petabytes**
+**Functional requirements**
 
----
+- Compose and send email to internal (same-provider) and external (any SMTP-speaking) recipients, with attachments up to a configurable size.
+- Receive email addressed to the mailbox from any sender on the internet.
+- View a threaded/conversation view, and search the entire mailbox by sender, subject, body text, and attachment filename.
+- Organize mail into folders/labels, mark read/unread, flag, and delete (soft-delete with a recovery window).
+- Near-real-time notification of new mail to connected clients (web push, mobile push, IMAP IDLE).
+- Support standard client protocols (IMAP, a vendor API) alongside the first-party web client.
 
-## Step 2: High-Level Design
+**Nonfunctional requirements — worked example numbers for this lesson**
 
-### Traditional Mail Server (Single-Server, Won't Scale)
-Classic setup: a mail-transfer agent (e.g., Sendmail), local storage (mbox/Maildir files), and POP/IMAP for retrieval. Works only for small user counts. Modern internet-scale email requires a **distributed** design.
+- 80 million active mailboxes, averaging 40 messages/day received and 8 messages/day sent per mailbox.
+- P99 latency under 5 seconds for internal delivery; under 60 seconds for accept-into-inbox of external mail under normal load.
+- Search returns in under 300ms at P95 for a mailbox with up to 500K messages.
+- 99.95% availability for send/receive; the read path should degrade gracefully rather than go fully down during partial outages.
+- Durability: once acknowledged to the sending MTA, a message must not be lost — a hard requirement, since that acknowledgment is a promise to a third party.
+- Average message body 12KB, 0.4 attachments per message at ~900KB average size (most messages have none; a minority of large attachments dominate the average).
+- Retention: mail kept indefinitely unless deleted by the user; deleted mail purged after a 30-day trash window.
 
-### Distributed Architecture Components
+**Scoping questions worth asking**
 
-**Send path:**
-1. **Webmail / mobile clients** → talk over HTTPS/SMTP
-2. **Load balancer** distributes traffic
-3. **Web servers** (stateless) handle auth, rate limiting, request routing
-4. **SMTP outgoing servers / queue** — outgoing emails are placed on a **message queue (outgoing queue)**; SMTP workers send them out
-5. **SMTP outgoing workers** look up recipient **MX records** and deliver; handle bounces/retries
+- Do we build the receiving MTA and spam filter ourselves, or assume a managed inbound relay?
+- Do we need IMAP/POP for third-party clients, or is this API- and webmail-only?
+- Is end-to-end encryption in scope, or just transport encryption and encryption at rest?
+- Is virus scanning a hard gate before delivery, or an async, non-blocking pass?
+- Single-region or multi-region from day one?
 
-**Receive path:**
-1. **SMTP incoming servers** accept mail from the outside world
-2. Mail processing workers run **spam/virus filtering** and **rules/filters**
-3. Accepted mail is written to **storage** and **metadata**, then pushed to clients (via real-time channel) and made retrievable via IMAP/HTTPS
+## Back-of-the-Envelope
 
-### Core Services
-- **Authentication service** — verifies users
-- **Web servers** — RESTful (or webmail) front-end for clients
-- **Real-time servers** — push new email to connected clients (long polling / WebSocket / SSE)
-- **Metadata service** — stores email metadata (subject, sender, recipients, flags, folder/label)
-- **Attachment service** — stores attachments in distributed object storage
-- **Distributed cache** — caches the most recent emails (hot data) for fast inbox loads
-- **Search service** — full-text search over email content
-- **Message queues** — decouple incoming/outgoing processing
+**Worked example: mailbox and message volume**
 
-### Email Sending Flow (numbered)
-1. User composes and sends; web server validates and assigns metadata
-2. Basic validations (size limits, recipient format)
-3. Email handed to the **outgoing queue**
-4. If the recipient is on the **same** mail service, write directly to that user's storage (skip external SMTP)
-5. Otherwise, an SMTP outgoing worker resolves MX and delivers; on failure it retries with backoff and eventually bounces
+- 80,000,000 active mailboxes. Inbound: 40 msgs/day × 80M = 3.2 billion inbound messages/day. Outbound: 8 msgs/day × 80M = 640 million sent messages/day, before fan-out.
+- Assume average fan-out of 1.5 recipients per send → 640M × 1.5 ≈ 960 million outbound deliveries/day.
+- Combined: 3.2B + 0.96B ≈ 4.16 billion message deliveries/day.
 
-### Email Receiving Flow (numbered)
-1. SMTP incoming server accepts the connection
-2. Worker performs anti-spam / anti-virus, then applies user filter rules
-3. Email and attachments written to storage; metadata recorded
-4. If the recipient is online, the **real-time server** pushes a notification; otherwise the email waits and the client syncs via IMAP/HTTPS later
+**Worked example: average and peak QPS**
 
----
+- 4.16B / 86,400 seconds ≈ 48,150 messages/sec average. Email traffic is bursty around business hours and skewed toward bulk sends, so a 4x peak-to-average ratio is a reasonable planning assumption.
+- Peak throughput ≈ 48,150 × 4 ≈ 192,600 messages/sec system-wide, split roughly ~150K/sec inbound and ~45K/sec outbound at peak.
 
-## Step 3: Design Deep Dive
+**Worked example: storage growth per day and per year**
 
-### Metadata Storage Characteristics
-Email metadata has special properties driving the data-store choice:
-- **Heavy in number, small in size** — billions of small rows
-- Read-heavy with frequent updates (read/unread, labels)
-- Strong need for **isolation** between users (one user's data never bleeds into another's)
-- Heavy use of **folder/label/conversation** views and ordering by time
+- Treat bodies and attachments separately since attachments dominate and most messages carry none. Bodies: 4.16B × 12KB ≈ 49.9 TB/day. Attachments: 40% of messages carry one, averaging 900KB → 4.16B × 0.4 × 900KB ≈ 1.5 PB/day.
+- Total raw ingest: ≈ 1.55 PB/day, or ≈ 566 PB/year before replication or compression.
+- With ~1.5x replication/erasure-coding overhead and ~2x compression on text bodies (negligible on already-compressed attachments), realistic effective growth lands around 700-850 PB/year — the reason bodies and attachments belong in object storage with lifecycle tiering, not a relational database.
 
-### Why a Distributed (NoSQL/Column) Store
-A single relational DB cannot hold petabytes of metadata for 1B users. Choose a distributed store. The chapter weighs options and favors a **distributed column-family / NoSQL store** (e.g., a Bigtable/Cassandra/HBase-style system) because:
-- Massive horizontal scale and high write throughput
-- Natural fit for a **wide-column** model keyed by user
-- Tunable consistency
+**Worked example: metadata sizing and push fan-out**
 
-### Metadata Table Design
-A common design is to partition by **user_id** so all of a user's mail is co-located:
+- Each message's metadata row (IDs, sender, subject, flags, timestamp, storage pointer) runs ~500 bytes with indexes: 4.16B/day × 500 bytes ≈ 2.08 TB/day, ≈ 760 TB/year before replication — three orders of magnitude smaller than the blob volume, confirming why metadata and bodies scale on separate systems.
+- Assume 25% of mailboxes have an actively connected client at any moment: 20 million concurrent connections, each needing a push within 2 seconds — so the notification fan-out service needs throughput on the same order as inbound QPS (~150K/sec at peak).
 
-**Row key:** `user_id`
-**Column families:**
-- **Inbox / folder index:** columns keyed by `(folder/label, timestamp, email_id)` → enables ordered listing and read/unread filters
-- **Email object:** `email_id` → metadata blob (subject, from, to, flags, snippet, attachment refs)
+These numbers exist to calibrate decisions, not to be memorized: attachments dominate storage, metadata needs sharding by mailbox, and both inbound and notification paths need horizontally scalable queues.
 
-This supports the core queries efficiently:
-- List all emails in a folder (range scan over the folder index)
-- Filter read/unread (a flag column / secondary index)
-- Get a single email's metadata by id
+## High-Level Architecture
 
-### Attachment Storage
-- Attachments are large and immutable → store in **distributed object storage** (S3-like blob store), not in the metadata DB.
-- Metadata holds a **reference (pointer/URL)** to each attachment blob.
-- Dedup identical attachments by content hash to save space.
+A minimal version of the diagram before the narrative.
 
-### Distributed Object Storage Properties
-- Erasure coding / replication for durability
-- Attachments are write-once, read-many; cache hot ones at the edge
-
-### Email Deliverability & Anti-Spam
-- **Reputation:** sending-IP and domain reputation affect deliverability
-- **Authentication standards:** **SPF**, **DKIM**, and **DMARC** verify sender legitimacy and reduce spoofing
-- **Spam/virus pipeline** scores inbound mail; rules route to spam folder or reject
-
-### Search
-Searching email by subject/sender/body for 1B users is the hardest read-side feature.
-
-**Two approaches discussed:**
-1. **Elasticsearch (separate search cluster):**
-   - Pros: mature full-text search, ranking, easy to integrate
-   - Cons: a second system to operate; keeping it in sync with the metadata store; very high write/index volume; large cost at email scale
-2. **Native/custom search built into the storage layer:**
-   - Build inverted indexes co-located with the document store (like Gmail's approach)
-   - Pros: single system, consistency, scales with the data store, lower cross-system overhead
-   - Cons: much more engineering effort to build and maintain
-
-At billion-user scale, large providers tend to build a **custom search** tightly integrated with storage; Elasticsearch is a reasonable starting point for smaller scale.
-
-### Consistency vs. Availability
-- Email favors **availability** and **eventual consistency** for most operations (e.g., a label change can propagate slightly late).
-- However, the **same email must not be lost** and must not be shown twice — use idempotent writes keyed by `email_id`.
-- Within a single user's mailbox, stronger ordering/consistency is desirable for a coherent inbox view.
-
-### Scaling & Fault Tolerance
-- **Stateless web/real-time servers** scale horizontally behind load balancers
-- **Metadata store** scales by partitioning on `user_id`; replicate partitions across nodes/zones
-- **Message queues** absorb spikes and decouple send/receive workers
-- **Caching** of recent emails reduces store load for the common "load my inbox" request
-- Replicate across data centers/regions for disaster recovery
-
----
-
-## Step 4: Wrap Up
-
-### Summary of Key Decisions
-- Use **SMTP** to send, **IMAP/HTTPS** to retrieve (multi-device sync via IMAP).
-- Decouple send/receive with **message queues**; SMTP workers handle MX lookup, retries, bounces.
-- Store **metadata** in a distributed **wide-column/NoSQL** store partitioned by `user_id`.
-- Store **attachments** in distributed **object storage**, referenced from metadata.
-- Provide **search** via Elasticsearch (smaller scale) or a custom storage-integrated index (hyperscale).
-- Enforce **SPF/DKIM/DMARC** and a spam/virus pipeline for deliverability and safety.
-- Favor **availability + eventual consistency**, with idempotency to avoid loss/duplication.
-- Real-time push for new mail; cache recent emails for fast inbox loads.
-
-### Additional Talking Points
-- Mark read/unread, labels/folders, threading (conversations)
-- Rate limiting and abuse prevention on the send path
-- GDPR/retention/deletion and per-user data isolation
-- Cross-region replication for reliability and locality
-
----
-
-## Deep Enrichment: Distributed Email Service
-
-### Back-of-the-Envelope Math (Detail)
-
-Worked numbers, step by step, for a 1B-user service.
-
-**Step 1 — Outbound mail.**
-- 1B users × 10 sent/day = 10B sends/day.
-- Average QPS = 10^10 / 86,400 ≈ 115K QPS. Round to **~100K QPS**.
-- Peak: 5× average ≈ **~500K QPS** for outbound SMTP workers.
-
-**Step 2 — Inbound mail.**
-- Asymmetric: business / spam recipients see ~100× inbound of outbound. Estimate inbound ≈ 50B/day ≈ **~580K QPS** average, multi-million peak for the largest providers.
-- Of inbound, the spam pipeline filters >70% at SMTP-time (pre-DATA or during DATA) before the mail ever hits storage.
-
-**Step 3 — Read QPS.**
-- Webmail idle poll: ~30s; mobile push tokens reduce polling. Effective read QPS for "new mail arrived?" checks: **~1M QPS** at billion-user scale.
-- Inbox listing (folder open): assume each user opens the inbox ~10×/day → **~115K QPS** for inbox renders, cacheable.
-
-**Step 4 — Storage.**
-- Metadata per email: ~50 KB (sender, recipients, headers, snippet, body excerpt).
-- Attachment average: ~500 KB; long tail of multi-MB attachments.
-- Total mail kept: assume 90 days hot, 5 years cold archive.
-  - Daily inbound (kept) ≈ 30B × 0.3 = 9B × 50 KB metadata = 450 TB/day metadata.
-  - Daily attachments ≈ 5% of mail × 500 KB ≈ 5 × 10^8 × 500 KB = 250 TB/day attachments.
-  - 90-day hot: ~62 PB metadata + ~22 PB attachments.
-  - 5-year cold: on the order of **exabytes** total.
-
-**Step 5 — Search index.**
-- 9B docs/day × ~10 KB indexed each = 90 TB/day of new index data.
-- Index size typically 1.5–3× raw text → 100–300 TB/day of new index.
-
-**Step 6 — Cache sizing.**
-- Per-user recent-N (last 50 emails metadata): 50 × 50 KB = 2.5 MB.
-- 1B users × 2.5 MB = **2.5 PB** for a full cache — infeasible. Mitigate by caching only **active users** (last 30 days): 200M users × 2.5 MB = 500 GB. Comfortable in a Redis cluster.
-
-**Step 7 — SMTP worker fleet.**
-- 500K QPS outbound, each SMTP delivery takes ~500 ms (DNS + connection + DATA): 500K × 0.5 = 250K concurrent outbound. Spread across 10K workers = 25 conn/worker. Realistic.
-
-### ASCII Architecture Diagrams
-
-#### 1) Send path (sequence)
-
-```
-User        Web App     Auth Svc    Outgoing MQ    SMTP Worker    DNS (MX)   Recipient MX
-  |             |            |            |              |             |             |
-  | POST /send  |            |            |              |             |             |
-  |------------>|            |            |              |             |             |
-  |             | validate   |            |              |             |             |
-  |             |----------- |-->         |              |             |             |
-  |             |<-- 200 OK--|            |              |             |             |
-  |             | enqueue(msg, idemp)     |              |             |             |
-  |             |------------------------>|              |             |             |
-  |             |            |            |  poll        |             |             |
-  |             |            |            |------------->|             |             |
-  |             |            |            |              | MX lookup   |             |
-  |             |            |            |              |------------>|             |
-  |             |            |            |              |<-- MX 10 --|             |
-  |             |            |            |              | SMTP connect               |
-  |             |            |            |              |-------------------------->|
-  |             |            |            |              | MAIL FROM / RCPT TO       |
-  |             |            |            |              |-------------------------->|
-  |             |            |            |              | DATA                      |
-  |             |            |            |              |-------------------------->|
-  |             |            |            |              | 250 OK                    |
-  |             |            |            |              |<--------------------------|
-  |             |            |            |              | ack -> remove from queue  |
-  |             |            |            |              |----->                      |
-  |<-- 200 OK---|            |            |              |             |             |
+```mermaid
+flowchart TD
+    Sender["External sender MTA"] --> InboundMX["Inbound MX gateway"]
+    InboundMX --> SpamPipe["Spam/virus scan pipeline"]
+    SpamPipe --> DeliveryQ["Delivery queue"]
+    DeliveryQ --> MailboxSvc["Mailbox service"]
+    MailboxSvc --> MetaDB["Metadata DB (sharded)"]
+    MailboxSvc --> BlobStore["Object storage (bodies/attachments)"]
+    MailboxSvc --> IndexQ["Indexing queue"]
+    IndexQ --> SearchIdx["Search index (per-user shards)"]
+    MailboxSvc --> NotifySvc["Notification/push service"]
+    NotifySvc --> Clients["Web/mobile clients"]
+    Clients --> API["Mail API / IMAP gateway"]
+    API --> MetaDB
+    API --> BlobStore
+    API --> SearchIdx
+    Client2["Composing user"] --> OutboundAPI["Send API"]
+    OutboundAPI --> OutboundQ["Outbound queue"]
+    OutboundQ --> OutboundMTA["Outbound MTA pool"]
+    OutboundMTA --> Recipient["Recipient's MX"]
 ```
 
-Internal recipient shortcut (same service):
-```
-Web App -> Outgoing MQ -> Recipient Svc (write to recipient's metadata + storage)
-        (skip external SMTP)
-```
+An external message arrives at the internet-facing inbound MX gateway, passes through a spam/virus scanning pipeline (covered below), then hits a delivery queue that decouples ingestion rate from the mailbox service's write rate — the shock absorber during spam floods or delivery bursts. The mailbox service writes metadata to a sharded database, the body and attachments to object storage, and emits events onto an indexing queue (search) and to the notification service (push).
 
-#### 2) Receive path (sequence)
+On the send side, a user composing mail hits a send API, which validates and enqueues the message; a pool of outbound MTA workers handles the SMTP conversation with the recipient's server, including retries and bounce handling. Clients — web, mobile, and third-party IMAP — read through a unified API layer that fans out to the metadata store, object storage, and search index.
 
-```
-External MX  SMTP In   Spam/Virus  Filter Rules  Storage  Metadata  Real-Time  Client
-    |          Worker     Pipeline        |         |          |         |          |
-    | connect  |            |             |         |          |         |          |
-    |--------->|            |             |         |          |         |          |
-    |          | HELO/EHLO  |             |         |          |         |          |
-    |          |<---------->|             |         |          |         |          |
-    |          | MAIL FROM  |             |         |          |         |          |
-    |          |<---------->|             |         |          |         |          |
-    |          | DATA       |             |         |          |         |          |
-    |          |<---------->|             |         |          |         |          |
-    |          | submit     |             |         |          |         |          |
-    |          |----------->|             |         |          |         |          |
-    |          |            | RBL/DNSBL   |         |          |         |          |
-    |          |            | SPF/DKIM/DMARC       |          |         |          |
-    |          |            | content scan         |          |         |          |
-    |          |            | Bayes/SpamAssassin   |          |         |          |
-    |          |            | reject or accept     |         |          |         |          |
-    |          |            |-------------->       |         |          |         |          |
-    |          |            |            | apply user rules  |          |         |          |
-    |          |            |            |-------->|         |          |         |          |
-    |          |            |            |         | write obj|          |         |          |
-    |          |            |            |         |-------->|          |         |          |
-    |          |            |            |         | metadata|          |         |          |
-    |          |            |            |         |------------------> |         |          |
-    |          |            |            |         |          | push   |          |          |
-    |          |            |            |         |          |----------------->|          |
-    |          |            |            |         |          |         |  notify          |
-    |<-- 250 --|            |             |         |          |         |          |
-    |          |            |             |         |          |         |          |
+Worth calling out: inbound and outbound are architecturally separate pipelines with different failure modes, queues, and often different owning teams. Conflating them into one "mail processing service" makes both harder to scale independently.
+
+## Deep Dives
+
+### Scope: webmail send/receive at large scale
+
+At this scale, three things stop being edge cases and become core design constraints. Spam is not a minority of traffic — unsolicited and malicious mail routinely outnumbers legitimate mail 5:1 or more at the MX edge before any filtering, so the inbound gateway must be provisioned for adversarial volume, not just per-user legitimate traffic. A large share of traffic is transactional bulk mail — receipts, notifications, newsletters — needing different SLAs than "your friend emailed you." And email interoperates with every mail system on earth, so you inherit decades of protocol quirks a same-system chat app never faces. The scope decision affecting everything downstream is whether you run your own inbound MTA fleet and reputation program or sit behind a managed relay — building your own is a multi-quarter investment, not a weekend project.
+
+### Sending path: SMTP handoff, outbound queue, and deliverability
+
+Sending mail well is mostly a reputation and trust problem, not a throughput problem. Here's the flow.
+
+```mermaid
+sequenceDiagram
+    participant U as User client
+    participant A as Send API
+    participant Q as Outbound queue
+    participant W as Outbound MTA worker
+    participant R as Recipient MX
+    U->>A: Submit message + recipients
+    A->>A: Validate size, rate limit, sign DKIM
+    A->>Q: Enqueue per-recipient delivery job
+    Q->>W: Dequeue job
+    W->>R: SMTP handshake + DATA
+    R-->>W: 250 OK or 4xx/5xx
+    W->>Q: Ack success or requeue with backoff
 ```
 
-#### 3) Metadata storage layout (Cassandra-style)
+Once accepted, the send API signs the message with **DKIM** (a cryptographic signature over selected headers and body, verified via a public key in your DNS) so the recipient can confirm origin and integrity. The message splits into one delivery job per recipient domain, batching same-domain recipients into a single SMTP session, and lands on an outbound queue.
 
+Outbound MTA workers speak SMTP directly to the recipient's mail exchanger. A `250 OK` means acceptance for further processing, not final inbox delivery — a distinction that trips up engineers new to this space. A `5xx` is a hard, permanent bounce and shouldn't be retried; a `4xx` is soft/temporary and should retry with exponential backoff over roughly 24-72 hours before bouncing back to the sender.
+
+**SPF** is a DNS TXT record listing IPs authorized to send for your domain, checked against the connecting IP. **DMARC** sits atop SPF and DKIM: a policy record telling receivers what to do on failure (quarantine, reject, none) and where to send aggregate reports. None of the three alone guarantees inbox placement — they're necessary, not sufficient, to avoid the "obviously spoofed" bucket.
+
+What surprises newcomers is **IP warmup**: a fresh sending IP has no history, and providers throttle or junk its mail by default. You ramp volume gradually — a few hundred messages/day, doubling every few days over two to four weeks while watching bounce and complaint rates — before it earns full trust. Skip this and legitimate transactional mail gets silently spam-foldered, one of the most common production incidents here, since the SMTP transaction succeeds and the mail is simply never seen.
+
+### Receiving path: MX ingestion and the spam/virus scanning pipeline
+
+Inbound mail hits your MX servers, which need to be among the most defensively written code in the system, since they accept arbitrary bytes from anonymous, often hostile, senders.
+
+```mermaid
+flowchart LR
+    Conn["SMTP connection"] --> RepCheck["IP/reputation check"]
+    RepCheck --> RateLimit["Per-sender rate limit"]
+    RateLimit --> Parse["MIME parse + validate"]
+    Parse --> AVScan["Virus/malware scan"]
+    AVScan --> SpamScore["Spam scoring model"]
+    SpamScore --> Route{"Route decision"}
+    Route -->|"clean"| Inbox["Deliver to inbox"]
+    Route -->|"suspicious"| Junk["Deliver to spam folder"]
+    Route -->|"malicious"| Drop["Reject or quarantine"]
 ```
-Partition key: user_id
-Within partition, clustering keys:
 
-  InboxIdx:  (folder, ts_ms desc, email_id)  -> flags(read, starred, label_ids…)
-  EmailObj:  email_id                       -> {subject, from, to, snippet, att_refs[], size}
-  FolderIdx: (folder, conversation_id, ts)  -> email_id
-  LabelIdx:  (label_id, ts_ms desc, email_id) -> 1
+Stages run in order of cost, cheapest first, so garbage is rejected before spending CPU on expensive analysis. Connection-level reputation checks (blocklists, reverse DNS sanity) happen before the `DATA` payload is even accepted — far cheaper than accepting and discarding. Per-sender rate limiting stops one compromised account or botnet node from monopolizing capacity. Once accepted, the message is MIME-parsed (tolerating malformed input, since attackers craft malformed MIME to exploit lax parsers), scanned for malware, then scored by a model combining content features, sender reputation, and SPF/DKIM/DMARC results.
 
-A single user mailbox = one partition row (replicated 3x).
-Cassandra stores these as wide-column rows; range scans are over the clustering keys.
+Scanning must be **asynchronous relative to SMTP acceptance** wherever possible, since SMTP clients time out and a slow virus scan shouldn't make the sender think delivery failed when it actually succeeded. Most production systems issue `250 OK` once durably queued, then run heavier scans as an async stage before mailbox placement — accepting a brief "pending" window rather than hanging an SMTP client on a slow scanner.
+
+### Storage: metadata, bodies, and mailbox partitioning
+
+A message has two very differently shaped pieces of data, and shoving both into the same store is a common mistake. Metadata — sender, recipients, subject, flags, timestamps, thread ID, a pointer to the body — is small, structured, and queried constantly. Bodies and attachments are large, opaque, and read rarely per byte stored.
+
+The natural split: metadata lives in a horizontally sharded store partitioned by mailbox ID, not message ID — you almost always query "give me this user's mail," so co-locating one user's metadata on one shard avoids fan-out reads. Bodies and attachments live in object storage, addressed by a content hash or generated key, with lifecycle policies moving older attachments to cheaper tiers.
+
+```sql
+-- simplified metadata schema, one logical table, sharded by mailbox_id
+CREATE TABLE messages (
+    mailbox_id     BIGINT NOT NULL,
+    message_id     BIGINT NOT NULL,
+    thread_id      BIGINT NOT NULL,
+    sender         VARCHAR(320) NOT NULL,
+    subject        VARCHAR(998),
+    flags          SMALLINT NOT NULL DEFAULT 0,
+    received_at    TIMESTAMP NOT NULL,
+    body_ptr       VARCHAR(256) NOT NULL,  -- object storage key
+    size_bytes     INT NOT NULL,
+    PRIMARY KEY (mailbox_id, received_at, message_id)
+);
 ```
 
-### Trade-off Tables
+Folder and thread views are then **denormalized**, not computed live from a join every time: a separate `folder_view` table keyed by `(mailbox_id, folder_id, received_at)` is updated whenever a message is filed, so listing "Inbox, newest first" is a single-shard range scan, not a filter over the whole mailbox. Thread views similarly maintain a `thread_id → [message_id...]` structure updated as messages arrive, instead of recomputing header matching on every read.
 
-#### 1) Metadata store choice
+**Worked example: partitioning math.** With 80M mailboxes and a target shard size of ~200K mailboxes (to keep per-shard load manageable and rebalancing granular), you need 80,000,000 / 200,000 = 400 shards. With metadata settling around 9.5MB/mailbox/year (760TB/year ÷ 80M mailboxes), each shard holds ~200,000 × 9.5MB ≈ 1.9TB/year — comfortable for a single well-provisioned node group for years before a split is needed, confirming 400 as a reasonable starting count.
 
-| Store | Read pattern fit | Write throughput | Operational cost | Per-user isolation | Notes |
-|--------|------------------|------------------|------------------|---------------------|-------|
-| Cassandra | Excellent (wide-column, range scan) | Very high | Medium | Native partition | Industry default |
-| HBase | Excellent | Very high | High (ZooKeeper, HDFS) | Native partition | Used at older hyperscalers |
-| ScyllaDB | Excellent | Higher than Cassandra | Lower than Cassandra | Native partition | C++ rewrite, lower tail latency |
-| Bigtable | Excellent | Very high | Low (managed) | Native partition | Google internal + GCP |
-| DynamoDB | Good (single-partition range scans ok) | High | Pay-per-request | Partition key | Easy, but hot partition pricing risk |
-| Postgres (sharded) | Good | Medium | Low–medium | Manual | Single-DB simplicity; scale ceiling |
-| MongoDB | Good (rich indexing) | Medium-high | Medium | Shard key | Doc-model fits metadata |
+Object storage keys should be mailbox-scoped (e.g., `mailbox/{mailbox_id}/{message_id}/body`) so per-user export or deletion is a prefix scan, not a global search. Attachments above a threshold (say 5MB) should be chunked to bound read latency and allow partial reads for previews.
 
-#### 2) Search architecture
+### Search, threading, sync, and reliability across data centers
 
-| Approach | Latency | Index freshness | Operational cost | Engineering cost | Best fit |
-|----------|---------|------------------|------------------|-------------------|----------|
-| Elasticsearch (separate) | ~100 ms | Seconds | Medium-high | Low | Small/medium scale |
-| Self-hosted Solr | ~100 ms | Seconds | Medium-high | Medium | Open-source shops |
-| Custom storage-integrated | ~50 ms | Real-time | Lower per query at scale | Very high | Hyperscale (Gmail-style) |
-| OpenSearch (managed) | ~100 ms | Seconds | Medium | Low | AWS-native |
-| Typesense / Meilisearch | ~50 ms | Seconds | Low | Low | Smaller scale, simpler |
+Full-text search cannot run as a live query against the metadata store — scanning opaque body blobs for every keystroke is a non-starter at this scale. Instead, indexing runs asynchronously off the same event that triggers mailbox delivery.
 
-#### 3) Deliverability & security
+```mermaid
+sequenceDiagram
+    participant M as Mailbox service
+    participant Q as Indexing queue
+    participant I as Indexer worker
+    participant S as Search index (per-user shard)
+    M->>Q: Emit index-me event with message ref
+    Q->>I: Dequeue event
+    I->>I: Fetch body, tokenize, extract terms
+    I->>S: Write postings to user's index shard
+```
 
-| Mechanism | What it stops | Failure mode | Operational cost |
-|-----------|---------------|--------------|-------------------|
-| SPF | Sender-IP spoofing | Forwarders break SPF | Low (DNS record) |
-| DKIM | Body tampering, header spoofing | Key rotation, replay | Medium (signing infra + DNS) |
-| DMARC | Aligns SPF/DKIM, reporting | Policy misconfig drops legit mail | Medium (reporting + alignment) |
-| SpamAssassin / rspamd | Spam content scoring | Rules go stale; new bypasses | Medium |
-| RBL/DNSBL | Known-bad senders | False positives | Low |
-| TLS (SMTP+IMAP) | On-wire eavesdropping | Misconfigured certs | Low–medium |
-| ARC | Forwarded mail authentication | Complex, niche | Medium |
+Each user's search index is its own shard — per-user inverted indexes rather than one giant global index — since email search is almost always scoped to "my mailbox," so a shared global index buys nothing but adds blast radius. The lag between "delivered" and "searchable" is a genuine trade-off: a user can briefly see a message in their inbox before it appears in search, typically milliseconds to a couple of seconds, longer during backlog — acceptable for not blocking delivery on index writes.
 
-#### 4) Real-time push
+**Threading** groups messages using `In-Reply-To` / `References` headers when present and honest, falling back to normalized subject line plus participant set, since a meaningful share of real-world mail has missing or incorrect threading headers. The thread ID is assigned at delivery time and stored in metadata, so listing a thread is a metadata-only read.
 
-| Mechanism | Latency | Battery impact | Connection cost | Best fit |
-|-----------|---------|----------------|------------------|----------|
-| WebSocket | Sub-second | Low (idle) | Medium | Webmail |
-| Server-Sent Events (SSE) | Sub-second | Low (idle) | Low | Webmail (one-way) |
-| Long polling | 1–30 s | Medium | Medium | Legacy clients |
-| Push (APNs/FCM) | Sub-second | Very low | Very low | Mobile |
-| Idle polling | 30–60 s | Medium | High | Fallback |
+**Sync protocols** matter because users access mail from more than one client. IMAP's `IDLE` lets a client hold a connection open and get a near-instant push the moment new mail arrives, instead of polling. For web and mobile, the equivalent is a pub/sub layer: the mailbox service publishes a "new mail" event, a fan-out service looks up registered connections/push tokens, and delivers a WebSocket push or a mobile push carrying just a wake-up signal.
 
-### Real-World Case Studies
+**Reliability and multi-DC:** metadata writes need synchronous replication within a region and asynchronous replication across regions for disaster recovery — synchronous cross-region replication on every write isn't viable at this volume. A mailbox is homed to a primary region for steady-state traffic; a secondary region holds a lagged replica promotable on regional failure, accepting a small reconciliation window afterward. Outbound MTA workers are stateless and run active-active with no coordination beyond the shared queue.
 
-#### 1) Gmail (Google)
-Gmail runs on Google's internal stack: **GFS / Colossus** for attachment storage, **Bigtable** for per-user metadata (one Bigtable row per user with column families for folders, conversations, and message data), **Google Search appliances** for full-text indexing, and a custom spam pipeline. Gmail's "search, don't sort" philosophy drives the search-integrated storage. Public talks (Jeff Dean, 2009; more recent Velocity conferences) describe durability via replication across data centers and consistent hashing for mail storage. (Sources: Dean & Ghemawat, "MapReduce", OSDI 2004; Google AI Blog; High Scalability posts.)
+## Trade-offs
 
-#### 2) Microsoft Exchange / Outlook.com
-Exchange historically used **Extensible Storage Engine (ESE/ISAM)** for mailbox stores. Outlook.com's migration to cloud ("Project Titan", ~2015) moved mailboxes to a distributed store backed by **Azure Cosmos DB** and Azure Blob Storage. The cloud migration is a textbook example of migrating a deeply stateful, IMAP-coupled protocol stack to a multi-tenant cloud-native architecture while preserving IMAP and POP interop. (Sources: Microsoft Mechanics, Exchange Team blog posts.)
+| Approach | Latency | Complexity | Cost | Consistency | Ops burden |
+|---|---|---|---|---|---|
+| Own inbound MTA + reputation program | Low, once warmed up | High — years of tuning | High (IP pools, monitoring, abuse) | N/A | High — 24/7 deliverability ops |
+| Managed inbound/outbound relay | Slightly higher, provider-dependent | Low | Pay-per-message | N/A | Low |
+| Sync cross-region replication | Higher write latency | High | High (bandwidth, coordination) | Strong | Medium-high |
+| Async replication + regional homing | Low local writes | Medium | Lower | Eventual, bounded lag | Medium |
+| Global search index (one index) | Simpler cross-user query (rarely needed) | Higher — hot shard risk | Lower shard count, bigger blast radius | N/A | Medium-high |
+| Per-user search index shards | Consistent per-user latency | Lower per-shard complexity | Slightly more shard overhead | N/A | Lower, easier deletion |
+| Bodies inline in metadata DB | Fewer round trips | Low initially, breaks at scale | Very high (DB storage is pricey) | Strong | High once DB bloats |
+| Bodies in object storage | One extra fetch | Medium (two systems) | Much lower | Pointer consistency needed | Medium |
 
-#### 3) SendGrid (Twilio)
-SendGrid pioneered **APIs as a delivery service** — `POST /v3/mail/send` with a JSON body — and ran the largest non-Google outbound mail platform for years. Architecture emphasizes **IP reputation isolation per sender**, **dedicated sending IPs**, **suppression lists**, and **event webhooks** for delivery/bounce/spam reports. After Twilio acquisition, SendGrid continues to operate as a managed SMTP relay with strong deliverability tooling. (Sources: SendGrid docs, Twilio blog.)
+Every row trades latency or complexity for a large reduction in cost or operational fragility at scale — the "obvious" simple choice (inline bodies, one global index, synchronous everything) is fine at demo scale and falls over at the scale this lesson describes.
 
-#### 4) Mailgun (Sinch / Pathwire)
-Mailgun is a developer-focused transactional email API. Internally it routes mail through **Mailgun MTA** (Postfix-derived) with custom milter pipelines for spam scanning, DKIM signing, and bounce classification. The platform surfaces per-domain analytics (opens, clicks, bounces) via a Kafka-driven event pipeline. (Sources: Mailgun engineering blog.)
+## Failure Modes and Pitfalls
 
-#### 5) Postmark
-Postmark distinguishes **transactional** vs. **broadcast** streams and uses **dedicated transactional IPs** with strict reputation policing to ensure deliverability for password-reset and 2FA emails. They publish detailed deliverability blog posts on **DMARC alignment**, **BIMI**, and **List-Unsubscribe** headers. (Sources: Postmark blog, ActiveCampaign engineering.)
+- **Treating deliverability as someone else's problem.** Teams that nail throughput but ignore IP warmup and complaint monitoring find password resets silently spam-foldered — no error anywhere, since the SMTP transaction succeeded.
+- **Blocking SMTP acceptance on synchronous scanning.** This causes sending MTAs to time out and retry, duplicating messages and burning ingestion capacity re-processing accepted work.
+- **Storing attachments in the metadata database "to keep it simple."** The most common reason a database bill and backup times explode; migrating later means a painful backfill.
+- **Assuming `250 OK` means the message reached the inbox.** It only means the receiver accepted responsibility for further processing — it can still land in spam or bounce later.
+- **Sharding metadata by message ID instead of mailbox ID.** This scatters one user's mail across every shard, turning "list my inbox" into scatter-gather instead of a single-shard scan.
+- **Ignoring bounce and complaint feedback loops.** A system that doesn't process these signals degrades its own reputation until deliverability quietly collapses.
+- **Building search as a synchronous side-effect of delivery.** This couples delivery latency to indexing latency, so a backlog delays the user seeing new mail at all.
 
-#### 6) AWS SES
-SES is AWS's SMTP relay / API service. It runs a multi-tenant MTA pool with **sending IP reputation** tracked per-account, a managed suppression list, and **configuration sets** that emit events (delivery, bounce, complaint, reject) to SNS/Kinesis/Firehose. SES sits behind a **sandbox** mode for new senders to prevent abuse. (Sources: AWS docs.)
+## Real-World Systems
 
-#### 7) Postfix / Exim (MTA internals)
-Postfix is a queue-and-daemon MTA architecture (qmgr, smtpd, cleanup, local, virtual) with separate processes for queue management, SMTP acceptance, content filtering, and delivery. Exim uses a single daemon with routing driven by **filter rules** and **string expansion**. Reading Postfix source is the canonical way to understand SMTP queue backpressure, retry policies, and bounce handling. (Sources: Postfix documentation; "The Book of Postfix".)
+Gmail is known publicly for running spam and phishing classification as a multi-stage pipeline combining reputation signals, content analysis, and ML models, favoring precision on the "block it" decision given the asymmetric cost of a missed phishing email versus an over-filtered newsletter. Google has also published on driving industry-wide SPF/DKIM/DMARC adoption, treating sender authentication as foundational rather than optional.
 
-#### 8) SpamAssassin / rspamd
-SpamAssassin is a Perl-based rule scorer with Bayesian classification; **rspamd** is a modern C/Lua alternative used by Fastmail and others. Both integrate with Postfix via **milter** protocol and combine header checks, body checks, RBLs, and reputation data. The industry has broadly moved from "score + threshold" to **reputation-driven** (SenderScore, Cisco Talos) with ML scoring on top. (Sources: Apache SpamAssassin docs, rspamd.com.)
+Microsoft's Exchange Online / Outlook.com stack publicly documents a layered filtering approach — connection filtering, content filtering, post-delivery attachment detonation in sandboxed environments — the same "cheapest checks first" philosophy covered in the receiving-path deep dive.
 
-#### 9) DKIM / SPF / DMARC / ARC
-- **SPF** (RFC 7208): DNS TXT record listing authorized sending IPs.
-- **DKIM** (RFC 6376): asymmetric signature over signed headers; public key in DNS.
-- **DMARC** (RFC 7489): alignment policy (none/quarantine/reject) over SPF and DKIM, with reporting (RUA/RUF).
-- **ARC** (RFC 8617): authenticated relay chain for forwarded mail (mailing lists, Gmail "send as").
-- **BIMI** (RFC Proposed): brand logo in inbox; relies on DMARC.
-Adoption accelerated after 2023 when Gmail and Yahoo began **requiring DMARC + SPF/DKIM alignment** for bulk senders. (Sources: M3AAWG; Gmail Sender Guidelines 2023/2024.)
+Amazon SES exemplifies the "managed relay" side of the trade-off table: it manages IP reputation and warmup for customers and publishes bounce/complaint rates back through a feedback mechanism.
 
-#### 10) Spamhaus
-Spamhaus Project maintains DNS-based blocklists (SBL, XBL, PBL, DBL) that most mail servers query in real time to reject known-spammy sources. Inclusion in SBL is reputational damage; delisting requires documented remediation.
+## Interview Q&A
 
-### Common Pitfalls & Failure Modes
+**Q: Why not store the message body and metadata together in one row?**
+A: Attachments dominate storage volume by two to three orders of magnitude over metadata, and object storage is far cheaper per byte. Mixing them means backups and index operations on the metadata store move attachment-sized bytes they don't need to, slowing the queries you run constantly.
 
-#### 1) Bounce loop / mail loop
-**Scenario:** A vacation auto-responder replies to a bounce notification, which triggers another bounce, ad infinitum. Mail queue fills, disk exhausts.
-**Mitigation:** detect loops via the `Auto-Submitted` header (RFC 3834) and silently drop; cap auto-response frequency per sender-recipient pair; use **VERP** (variable envelope return path) to identify the loop.
+**Q: How do you guarantee a message isn't lost between SMTP acceptance and mailbox delivery?**
+A: Durably persist it to a replicated queue before returning `250 OK`, and only drop it once the mailbox service confirms both the metadata write and the object-storage write succeeded. The acknowledgment is a promise, so it must not be issued before the data is safe.
 
-#### 2) SMTP TLS downgrade
-**Scenario:** A misconfigured destination advertises `STARTTLS` but only supports weak ciphers; an attacker forces downgrade and reads mail in clear.
-**Mitigation:** require **MTA-STS** (RFC 8461) and **TLSRPT** for enforced TLS; monitor reports; set minimum TLS 1.2 with modern cipher suites.
+**Q: Why is search an asynchronous pipeline instead of synchronous with delivery?**
+A: Indexing is comparatively expensive and can lag under load; coupling it to delivery would mean a slow indexer delays the user seeing new mail at all, worse than a brief window where mail is visible but not yet searchable.
 
-#### 3) Backscatter
-**Scenario:** Spammers forge `From` addresses; your server sends bounces to victims. Victims receive spam.
-**Mitigation:** never bounce on RCPT-time rejects (`550` instead of `bounce`); verify `From` against authenticated credentials; use a **VERP** envelope sender to identify legitimate bounces.
+**Q: What happens if a recipient's mail server is temporarily down?**
+A: The outbound MTA treats connection failures and 4xx responses as soft failures and retries with exponential backoff over a bounded window (commonly 24-72 hours), then bounces back to the sender rather than retrying indefinitely.
 
-#### 4) Idempotency gap on retries
-**Scenario:** Webmail POST `/send` is retried by the mobile app. Server creates two outgoing queue entries; recipient receives duplicates.
-**Mitigation:** require an `Idempotency-Key` header; store `(user_id, idempotency_key)` with a TTL of 24h; return the prior result on retry.
+**Q: How do you fairly support a 50-message mailbox and a 500,000-message mailbox on the same sharded store?**
+A: Partition by mailbox ID so each user's load is isolated to its own shard capacity; an outlier mailbox can get its own dedicated shard as a rebalancing operation, not a redesign.
 
-#### 5) Search index falls behind
-**Scenario:** A new mail is stored in metadata but not in the search index (write to one failed). User can't find an email they know exists.
-**Mitigation:** dual-write to metadata + outbox table; indexer consumes outbox; backfill job reconciles drift. Use **change data capture** from metadata to indexer to avoid app-level dual-writes.
+## Glossary
 
-#### 6) DMARC quarantine traps legit mail
-**Scenario:** An admin sets `p=quarantine` while a 3rd-party ESP still sends mail but isn't yet DKIM-aligned. Legitimate mail goes to spam.
-**Mitigation:** start with `p=none`; analyze DMARC reports for 30 days; only then move to `quarantine` then `reject`. Maintain a controlled-rollout change management process.
+| Term | Common misconception | Precise definition |
+|---|---|---|
+| MTA | "The mail server" as one monolithic thing | Mail Transfer Agent — relays mail between servers via SMTP; systems typically run separate inbound and outbound MTA fleets with different tuning |
+| MX record | Just "the server address for email" | A DNS record specifying which mail servers accept email for a domain, with priority ordering for failover |
+| SPF | Proves a message wasn't spoofed | A DNS record listing IPs authorized to send for a domain; it authenticates the sending server's IP, not message content or the visible From header |
+| DKIM | Encrypts the message | A cryptographic signature over headers/body verified via a DNS public key; proves integrity and origin authorization, not confidentiality |
+| DMARC | A stronger, independent auth check | A policy layer atop SPF and DKIM telling receivers what to do on failure (none/quarantine/reject) and enabling reporting; adds no cryptographic check of its own |
+| Bounce | Any delivery failure notification | An automated non-delivery report; a *hard* bounce is permanent (5xx) and a *soft* bounce is temporary (4xx, retryable) — conflating them wastes retry budget or gives up too early |
+| IMAP IDLE | A polling interval setting | An IMAP extension letting a client hold a connection open so the server can push new-mail notifications instantly, avoiding polling |
+| Mailbox sharding | Splitting messages evenly across servers | Partitioning storage so all data for a given mailbox is co-located, making single-user queries single-shard rather than scatter-gather |
+| IP warmup | A one-time setup step | A gradual, sustained ramp of sending volume from a new IP over weeks, monitored against bounce/complaint thresholds, before providers extend full trust |
 
-#### 7) User data leak across users
-**Scenario:** A bug in the partition router routes user A's metadata query to user B's partition. User A sees user B's mail. P0 incident.
-**Mitigation:** unit-test partition router against fuzz inputs; assert that `partition(user_id) != partition(user_id')` implies `user_id != user_id'`; add a read-time authorization check that compares the requesting user's token to the queried `user_id`.
+## Further Reading
 
-#### 8) Spam false positives cost users
-**Scenario:** A spam rule update starts flagging legitimate transactional email (receipts, shipping confirmations). Users miss orders.
-**Mitigation:** A/B test rule changes against a held-out corpus; require human review of false-positive impact; maintain a per-user "this is not spam" override.
-
-#### 9) Attachment virus scanning pipeline is single-threaded
-**Scenario:** All inbound attachments go through one ClamAV scanner instance. A 100 MB attachment blocks the queue.
-**Mitigation:** scanner pool with bounded concurrency; stream-scan without buffering entire file; reject oversized attachments early; sandbox scanning in an isolated VM for high-risk file types.
-
-#### 10) Time-bombed mailbox growth
-**Scenario:** User mailbox grows to 50 GB over years; index lookups slow; backup windows blow out.
-**Mitigation:** per-user quotas with warning thresholds; archive-and-trash rules; lazy compaction of soft-deleted rows; retention policy based on folder type (Trash 30 days, Spam 7 days, etc.).
-
-### Interview Q&A
-
-**Q1 — Clarifications.**
-Sketch: 1B users vs. 10M (very different infra choices)? Inbound:outbound ratio (transactional vs. mailbox service)? SLA on delivery latency (seconds for transactional, minutes for marketing)? Compliance requirements (GDPR, HIPAA, data residency)? Search depth (full-text body vs. metadata-only)? Mobile vs. web traffic split (drives real-time push design)?
-
-**Q2 — Capacity estimation.**
-Sketch: 1B users, ~10 sends/day/user → 10B sends/day → ~115K QPS outbound, 500K peak. Inbound 5–10× outbound. Storage: 90-day hot = ~84 PB metadata+attachments; 5-year cold = exabytes. Search index ~100–300 TB/day of new index data. SMTP worker fleet ~10K for outbound. Cache 200M active users × 2.5 MB = 500 GB.
-
-**Q3 — Why a wide-column store for metadata?**
-Sketch: per-user mailbox is naturally a wide row: many small entries (emails) keyed by timestamp; range scans for "list inbox" are cheap; updates are localized; partition by user_id gives natural isolation. A relational DB at 1B users hits operational limits; document stores index overhead per doc; wide-column gives both scale and natural access pattern.
-
-**Q4 — Search at scale: Elasticsearch vs. custom?**
-Sketch: at <100M users, **Elasticsearch** is the right answer — mature, integrates, ~100 ms latency, ops overhead manageable. At 1B+, the cost of indexing 9B docs/day and the latency of cross-cluster queries argue for **storage-integrated search** (Bigtable + custom index, like Gmail). The trade-off is engineering effort vs. ops cost.
-
-**Q5 — Exactly-once vs. at-least-once.**
-Sketch: emails are **idempotent by content hash + recipient tuple**. Store `message_id` on first write; reject duplicates by `(message_id, recipient)`. The receiving client may still see duplicates if a retry succeeded but the ack was lost — clients de-duplicate by `Message-ID` header.
-
-**Q6 — Real-time push design.**
-Sketch: persistent WebSocket per web client (idle cost is negligible); mobile uses FCM/APNs; fallback to IMAP IDLE for legacy clients. Server holds an in-memory map `user_id -> [connection]`; on new mail, push to each connection. If a user has 5 devices, fan out 5 messages; clients de-duplicate by `message_id`.
-
-**Q7 — "What if we 10×?"**
-Sketch: SMTP worker fleet scales linearly with outbound QPS; partition metadata by `hash(user_id)` to add shards; add regions. Cache compresses metadata blobs; consider per-user mailbox compaction (combine small mail into a single object blob) to reduce metadata row count. Move cold attachments to cheaper storage tier with lifecycle policies.
-
-**Q8 — "What if we go global?"**
-Sketch: region-local mail storage (data residency); global routing layer resolves `user_id -> home region`. Cross-region read (e.g., user travels) uses read replicas or a low-latency cache. MX records geo-locate inbound; spam pipeline runs per region. Watch for **GDPR cross-border transfer** — keep EU users' data in EU region.
-
-**Q9 — Anti-spam pipeline order.**
-Sketch: connection-time RBL/DNSBL (cheap reject); HELO/EHLO hostname checks; SPF/DKIM/DMARC alignment; size limits; spam score (rspamd/SpamAssassin); user filter rules; quarantine vs. accept. Order matters: do cheap network checks first so a million inbound bots don't cost CPU.
-
-**Q10 — How do you handle a user reporting spam from your platform?**
-Sketch: every email gets a `List-Unsubscribe` header (RFC 8058 one-click) — users can opt out without your UI. Feed complaints (FBL — feedback loop) from major receivers (Yahoo, Outlook, Comcast) into a **reputation system** that throttles or suspends senders. Maintain suppression list with hash of `(email, sender)` to prevent re-add.
-
-### Key Terms / Glossary
-
-| Term | Precise definition | Common misconception |
-|------|---------------------|----------------------|
-| **MTA** | Mail Transfer Agent — server that sends/receives SMTP. Postfix, Exim, Sendmail. | Confusing MTA with MDA (delivery agent) or MUA (client). |
-| **MDA** | Mail Delivery Agent — final delivery to mailbox. procmail, dovecot LDA. | Often merged with MTA in modern stacks. |
-| **MUA** | Mail User Agent — the client. Outlook, Apple Mail, webmail. | A modern webmail is its own IMAP server. |
-| **MX record** | DNS record type that maps a domain to one or more mail servers. | Lower preference value = higher priority; not all DNS providers sort correctly. |
-| **SPF** | Sender Policy Framework — DNS TXT record listing IPs allowed to send mail for a domain. | SPF breaks when mail is forwarded; use DKIM + DMARC alignment to compensate. |
-| **DKIM** | DomainKeys Identified Mail — asymmetric signature over headers; key in DNS. | DKIM does not authenticate the envelope sender (MAIL FROM), only the signed headers. |
-| **DMARC** | Policy + reporting on top of SPF/DKIM alignment. | `p=reject` without verified alignment breaks legitimate third-party senders. |
-| **ARC** | Authenticated Received Chain — preserves auth results across forwarding. | Solves the "mailing list breaks SPF" problem; adoption is uneven. |
-| **IMAP IDLE** | Server pushes a notification when a mailbox changes; client doesn't need to poll. | Not all IMAP servers support IDLE; some only support it on a single connection. |
-| **Maildir vs. mbox** | Maildir = one file per message; mbox = one file per folder. | mbox corruption loses the whole folder; Maildir is the modern default. |
-| **Backscatter** | Bounces sent to forged From addresses, victimizing innocent third parties. | Bounces should be sent only to authenticated senders, never to envelope From. |
-| **Bounce vs. DSN** | DSN (Delivery Status Notification) is the standardized bounce format. | Custom bounce formats break threading; prefer DSN per RFC 3461. |
-| **BIMI** | Brand Indicators for Message Identification — verified brand logo in inbox. | Requires DMARC enforcement; logos must be VMC-signed. |
-| **List-Unsubscribe** | Header for one-click unsubscribe (RFC 8058). | Required by Gmail/Yahoo for bulk senders (2024+). |
-| **FBL** | Feedback Loop — complaint feed from receivers back to senders. | Major receivers (Yahoo, Outlook) provide FBL; not all do. |
-| **Suppression list** | List of addresses that should never receive mail (bounced, complained, unsubscribed). | Suppression must be **global across sender accounts** to prevent re-add. |
+- [RFC 5321 — Simple Mail Transfer Protocol](https://www.rfc-editor.org/rfc/rfc5321) — the SMTP spec; skim for the reply-code semantics used throughout the sending-path deep dive.
+- [RFC 7208 — Sender Policy Framework (SPF)](https://www.rfc-editor.org/rfc/rfc7208) — the canonical SPF spec.
+- [RFC 6376 — DomainKeys Identified Mail (DKIM) Signatures](https://www.rfc-editor.org/rfc/rfc6376) — the DKIM signing and verification spec.
+- [DMARC.org — Overview](https://dmarc.org/overview/) — an accessible explanation of how DMARC composes SPF and DKIM results into policy.
+- [Google Postmaster Tools documentation](https://support.google.com/mail/answer/9981691) — Google's public guidance on reputation signals it evaluates for inbox placement.
+- [AWS — Amazon SES: Best Practices for Sender Reputation](https://docs.aws.amazon.com/ses/latest/dg/best-practices.html) — practical IP-warmup and complaint-rate guidance from a managed sending provider.
+- [Dovecot documentation](https://doc.dovecot.org/) — reference for how a widely deployed open-source IMAP server implements sync semantics.
+- [RFC 3501 — Internet Message Access Protocol (IMAP4rev1)](https://www.rfc-editor.org/rfc/rfc3501) — the IMAP protocol spec, background for the sync deep dive.

@@ -1,645 +1,319 @@
-# Design a Proximity Service
+# Proximity Service
 
-A proximity service answers the question: "What businesses are near me?" It powers Yelp-style discovery, "restaurants near me," store locators, and the backend of many location features. The technical heart of the problem is the **geospatial index** — a data structure that lets you find points within a radius of a location without scanning every record on Earth.
+## The Problem
 
----
+You've been asked to build the backend behind a "near me" feature — the kind of thing that powers a store locator, a food-delivery app showing nearby restaurants, or a dating app surfacing people within a few kilometers. The experience is deceptively simple: give the service your coordinates and a radius, get back a ranked list of the closest matches. Under the hood, this is one of the few design problems where the *data model itself* — points scattered across a two-dimensional surface — is fundamentally incompatible with the tools most engineers reach for first.
 
-## Step 1 — Understand the Problem & Establish Scope
+The reason it's hard isn't the query logic, it's the geometry. A relational database index answers one-dimensional questions efficiently: "give me everything where `price BETWEEN 10 AND 20`." Latitude and longitude are two independent dimensions, and "nearby" is a *radius* around a point, not a range on either axis alone. Bolt a circular search onto indexes built for linear ordering and you either scan far more rows than needed, or build a second, purpose-built structure to carve the world into searchable regions. Real deployments also have wildly uneven density — a single block in a dense downtown might hold 4,000 businesses while an equivalent-sized rural region has three — and that non-uniformity breaks naive partitioning in ways that don't show up until you're at scale.
 
-### Clarifying questions
+There's a second axis of difficulty: freshness versus throughput. Listings change — a shop closes, relocates, or a delivery zone shifts — and those writes are rare compared to read volume, but they still need to land in the index without taking the read path down for maintenance. Get the split wrong and you either serve stale results for hours, or rebuild your spatial index synchronously on every write and tank P99 latency. This lesson works through the indexing options, the read and write paths, and how proximity services actually fail in production.
 
-- What does "nearby" mean — a fixed radius (e.g., 5 km) or the nearest *k* results?
-- Can the **search radius** change? Yes — users may widen/narrow the search.
-- What's the **business count**? E.g., 200M businesses worldwide.
-- What's the **query volume**? E.g., 5,000 searches/sec — read-heavy.
-- Do business locations change often? Rarely — businesses are mostly static (added/edited/removed occasionally), unlike moving users.
-- Do we return business details too, or just IDs? Both: find nearby IDs, then fetch details.
+## Requirements and Scope
 
-### Functional requirements
+**Functional requirements**
 
-1. **Return businesses within a given radius** of a user's location (lat/long).
-2. Business owners can **add, update, delete** businesses (not reflected in real time — eventual consistency is fine).
-3. Users can **view detailed information** about a business.
+- Given a user's coordinates and a search radius, return up to `K` nearby businesses ranked by distance (default `K = 20`, configurable up to 50).
+- Support an optional category filter (coffee, hardware, pharmacy, etc.) combined with the distance search.
+- Business owners can create, update, and deactivate listings, including changing the location.
+- Return partial results gracefully if fewer than `K` matches exist within the requested radius, rather than expanding the radius silently.
 
-### Non-functional requirements
+**Out of scope (for this lesson)** — tracking live, constantly-moving entities (rideshare drivers, delivery couriers) is a related but distinct problem with its own consistency trade-offs; we're scoping this to relatively static points of interest, and calling out where the design would change for moving points.
 
-- **Low latency** — users expect fast results.
-- **High availability** — handle traffic spikes (lunchtime, events).
-- **Scalability** — 200M businesses, billions of lookups.
-- **Read-heavy** — far more searches than writes; optimize the read path. This is a defining property: business data is relatively static, so we can precompute and heavily cache the spatial index.
+**Nonfunctional requirements — worked numbers**
 
-### Back-of-envelope estimation
+- **Scale:** 40 million active business listings worldwide.
+- **Traffic:** read-heavy by roughly three orders of magnitude over writes.
+- **Latency:** P99 under 200 ms for a search request; P50 under 60 ms.
+- **Freshness:** a business location change should be reflected in search results within 5 minutes — eventual consistency is acceptable here, strict consistency is not required.
+- **Availability:** 99.9% for the read path (roughly 8.7 hours of allowed downtime per year); the write path can tolerate a slightly lower bar since it's not user-facing in real time.
+- **Global footprint:** requests should be served from the region closest to the user; the geo index needs to be shardable by geography.
 
-- Businesses: ~200M.
-- Search QPS: ~5,000/sec (reads dominate).
-- Each search reads a small set of nearby candidates, so per-query work must be tiny — we cannot scan 200M rows per request. The index is everything.
+**Scoping questions worth asking in an interview or a design doc before you commit to an approach:**
 
----
+- Are we only searching static points of interest, or do we also need to locate moving entities (people, vehicles)? This changes the write amplification story completely.
+- What's the maximum radius a client can request — 1 km or 500 km? Unbounded radius changes the fan-out math a lot.
+- Do we need to combine distance ranking with business quality signals (ratings, sponsorship), or is pure distance sufficient?
+- Is a single global index acceptable, or do compliance/data-residency requirements force per-region isolation?
+- How stale can results be after a business moves, and is "briefly missing from search" an acceptable failure mode, or does it need to be "briefly duplicated in two places"?
 
-## Step 2 — Propose High-Level Design & Get Buy-In
+## Back-of-the-Envelope
 
-### High-level architecture
-
-Two logically separate services behind a load balancer:
+**Worked example — request volume.** Assume the app has 12 million daily active users, and each one triggers a proximity search an average of 4 times a day (opening the app, panning the map, changing a filter).
 
 ```
-                    ┌─────────────────┐
-   Users ──► LB ──▶ │  LBS (Location-  │ ──► Geospatial index / cache
-   (search)         │  Based Service)  │      (read-only, replicated)
-                    └─────────────────┘
-                    ┌─────────────────┐
-   Owners ──► LB ──▶  │ Business Service │ ──► Business DB (primary + replicas)
-   (CRUD)             └─────────────────┘
+Total daily requests = 12,000,000 users × 4 searches/day = 48,000,000 requests/day
+Average QPS          = 48,000,000 / 86,400 seconds ≈ 555 QPS
 ```
 
-- **Location-Based Service (LBS)** — the **read-heavy core**. Given a location and radius, it returns nearby business IDs using the geospatial index. It is **stateless** and read-only (no writes), so it scales horizontally with ease and can be aggressively cached.
-- **Business Service** — handles **owner CRUD** (add/update/delete business) and **serving business details** to users. Writes go here.
+Real traffic isn't flat — lunch and evening commute produce sharp peaks. Using a peak-to-average multiplier of 8× (typical for consumer local-search traffic):
 
-Separating these matters because their access patterns differ wildly: LBS is high-QPS read-only; Business Service is write-capable but low-volume. Decoupling lets each scale on its own profile.
+```
+Peak QPS ≈ 555 × 8 ≈ 4,440 QPS
+```
 
-### The core challenge: indexing geospatial data
+That's the number the read path has to be provisioned for, not the 555 average — provisioning for average traffic is a classic way to get paged during lunch rush.
 
-A naive approach — store `(lat, long)` and run `SELECT ... WHERE distance(loc, :me) < :r` — forces a **full table scan** because the two coordinates are independent dimensions; a standard B-tree index on `lat` and another on `long` can't efficiently answer a 2D range/radius query. We need a **geospatial index** that maps 2D space onto something indexable.
+**Worked example — storage footprint.** Each business record needs an identifier, coordinates, a geohash key for indexing, a name, a category, and some metadata:
 
-Main families of solutions:
+```
+business_id   8 bytes
+latitude      8 bytes (double)
+longitude     8 bytes (double)
+geohash key  12 bytes (string, precision 7-8)
+name         ~30 bytes average
+category_id   4 bytes
+misc/flags   ~50 bytes
+-------------------------------
+core record  ~120 bytes
+```
 
-1. **Even/uniform grids** — divide the world into fixed-size cells.
-2. **Geohash** — recursively divide the world into 4 quadrants, encoding each cell as a string.
-3. **Quadtree** — an in-memory tree that adaptively subdivides dense regions.
-4. **Google S2 / Hilbert curve** — maps 2D to 1D along a space-filling curve.
+For 40 million listings: `40,000,000 × 120 bytes ≈ 4.8 GB` for the bare indexing fields. Full business documents (hours, photos references, descriptions) run closer to 400 bytes average, giving `40,000,000 × 400 bytes ≈ 16 GB` for the metadata store. With three-way replication for durability, total footprint across both stores lands around 60–80 GB — small enough that the hot portion of the index can live entirely in memory on a handful of nodes, which matters a lot for latency.
 
-### Approach 1 — Evenly divided grid
+**Worked example — bandwidth.** A response carrying 20 results at roughly 100 bytes each (id, name, lat/lng, distance, category) plus envelope overhead is about 2 KB:
 
-Split the map into fixed-size squares. Problem: **uneven distribution** — Manhattan has thousands of businesses per cell while a desert has none. Fixed cells either overload dense areas or waste space. This motivates *adaptive* schemes.
+```
+Peak egress ≈ 4,440 QPS × 2 KB ≈ 8.9 MB/s
+```
 
-### Approach 2 — Geohash (recommended baseline)
+Trivial by modern standards — bandwidth is never the bottleneck here; the spatial index lookup is.
 
-**Geohash** recursively bisects the world into 4 quadrants and encodes the path as a base-32 string. Each added character refines the cell (smaller area, higher precision).
+## High-Level Architecture
 
-- A geohash is a **prefix code**: nearby locations usually share a **common prefix**. `9q8yy` and `9q8yz` are adjacent-ish; the longer the shared prefix, the closer they are.
-- **Precision vs length:**
+Here's the shape of the system: a read path optimized for fast radius lookups, and a write path that updates the source of truth first and propagates into the index asynchronously.
 
-| Geohash length | Approx cell size |
+```mermaid
+flowchart TD
+    A["Mobile / web client"] --> B["API gateway"]
+    B --> C["Proximity service"]
+    C --> D["Geo index cache (Redis)"]
+    C --> E["Geo index shards"]
+    C --> F["Business metadata store"]
+    G["Business owner portal"] --> H["Business write API"]
+    H --> I["Business DB (source of truth)"]
+    I --> J["Change stream / queue"]
+    J --> K["Index builder"]
+    K --> E
+    K --> D
+```
+
+Walking through the flow: a client sends coordinates and a radius to the **API gateway**, which routes to the **proximity service**. That service first checks the **geo index cache** for the relevant grid cells; on a miss it queries the **geo index shards**, which store a mapping from spatial grid cells to business IDs. Once it has a candidate set of IDs, it fetches display data (name, hours, rating) from the **business metadata store**, computes exact distances, ranks, and returns the top `K`.
+
+On the write side, a business owner edits a listing through a separate **write API** that persists directly to the **business DB** — the single source of truth, normalized and easy to query by ID. That write emits an event onto a **change stream**, consumed by an **index builder** worker that computes the new grid cell(s) for the updated coordinates and pushes incremental updates into the geo index shards and invalidates the relevant cache entries. The read path never blocks on this pipeline; it only sees the update once the index builder has caught up, which is the deliberate eventual-consistency trade-off from the requirements above.
+
+## Deep Dives
+
+### Finding businesses near me — why a B-tree range query falls apart
+
+The instinctive first design is: store `(lat, lng)` as two columns in a relational table, put a B-tree index on each, and query `WHERE lat BETWEEN :minLat AND :maxLat AND lng BETWEEN :minLng AND :maxLng`. It looks like a bounding-box query, and it compiles, so it's tempting to ship. It falls apart for three reasons.
+
+First, a composite or single-column B-tree can only efficiently satisfy a range predicate on *one* of the two columns — the planner picks whichever index it estimates is more selective, filters using that, then scans and re-checks the second predicate row by row. Two independent one-dimensional indexes don't compose into a two-dimensional one.
+
+Second, even where the bounding box narrows things down, a box is not a circle. You over-fetch (everything in the enclosing square) then post-filter by actual distance, so your candidate set is roughly `4/π ≈ 1.27×` larger than needed in the ideal case — and far worse in practice, since dense B-tree scans on skewed data don't degrade gracefully.
+
+Third, and most damning at scale: this approach has zero awareness of density. A bounding box downtown and the same-sized box in a rural area return wildly different row counts, so there's no way to size a "good" box a priori — pick small and under-fill sparse areas, pick large and blow the latency budget in dense ones. What you want is a structure that adapts its granularity to local density, which is exactly what geospatial indexes are built for.
+
+### Geospatial indexing: geohash, quadtree, and hierarchical cell systems
+
+There are three broad families of index used in production geospatial systems, and picking between them is the central design decision of this lesson.
+
+**Geohash** encodes a `(lat, lng)` pair into a single string by recursively bisecting latitude and longitude ranges and interleaving the resulting bits, then base32-encoding the result. The key property: a longer shared prefix usually means two points are closer together, so nearby points cluster under nearby prefixes, and ordinary string indexing (a B-tree on a string column, or a sorted set) can do a "prefix range" query.
+
+**Worked example — geohash precision.** Each additional character roughly halves the cell dimensions in one axis:
+
+| Geohash length | Approx. cell width × height |
 |---|---|
-| 4 | ~39 km × 20 km |
-| 5 | ~5 km × 5 km |
-| 6 | ~1.2 km × 0.6 km |
-| 7 | ~150 m × 150 m |
+| 1 | ~5,000 km × 5,000 km |
+| 2 | ~1,250 km × 625 km |
+| 3 | ~156 × 156 km |
+| 4 | ~39.1 × 19.5 km |
+| 5 | ~4.9 × 4.9 km |
+| 6 | ~1.2 × 0.6 km |
+| 7 | ~153 × 153 m |
+| 8 | ~38 × 19 m |
 
-- **Query pattern:** convert the user's location to a geohash at the precision matching the search radius, then `SELECT * FROM geohash_index WHERE geohash LIKE '9q8yy%'`. A prefix match becomes a fast B-tree range scan on a single string column — exactly what databases are good at.
+Pick precision 6-7 for a "restaurants within 2 km" query, and you're indexing at roughly the right cell granularity without over- or under-partitioning.
 
-**Edge cases to address (important deep-dive points):**
+Geohash's well-known wart is the **boundary problem**: two points a meter apart can land in completely different top-level cells if they straddle a boundary, because the encoding is a space-filling curve (Z-order), not a true distance metric. A naive "match on my cell's prefix" query silently misses points closer than some it *did* find. The fix — non-negotiable in a real implementation — is to always search the user's cell *and* its eight neighbors (a 3×3 grid).
 
-- **Boundary problem:** two very close points can fall in adjacent cells with *different* prefixes (e.g., right at a quadrant border). Fix by also querying the **8 neighboring geohashes** around the center cell, then filtering by true distance.
-- **Not enough results:** if a precise geohash returns too few businesses, **remove the last character** (zoom out one level) to widen the search until enough candidates are found.
-
-### Approach 3 — Quadtree
-
-A **quadtree** is an in-memory tree that recursively subdivides space, but **adaptively**: a node splits into 4 children only when it holds more than a threshold number of businesses. Dense areas get deep subdivision; sparse areas stay shallow.
-
-- **Build:** start with the whole world at the root; recursively split any node exceeding the capacity (e.g., 100 businesses) until leaves are small enough.
-- **Query:** traverse from the root to the leaf containing the user, collect businesses in that leaf and neighboring leaves within the radius.
-- **Trade-offs:** memory-resident (fast, but must fit in RAM and be rebuilt on startup); building the tree for 200M points takes time and memory; updates require rebalancing. A typical quadtree of hundreds of millions of points still fits comfortably in a few GB of RAM per server.
-
-### Approach 4 — Google S2 / Hilbert curve
-
-Maps the sphere to a 1D index along the **Hilbert space-filling curve**, so points close in 2D are usually close in 1D. Great for **region coverage** queries and used by Google Maps. More complex; worth naming as an alternative, especially for arbitrary-shaped region queries.
-
-### Redis Geo — a practical off-the-shelf option
-
-**Redis GEO** commands (`GEOADD`, `GEOSEARCH`/`GEORADIUS`) implement geohashing on a **sorted set** internally: the 52-bit geohash is the score, and Redis range-scans it. For many real systems this is the pragmatic choice — it gives an in-memory geospatial index with radius queries out of the box, easily replicated for read scaling.
-
----
-
-## Step 3 — Design Deep Dive
-
-### Data model
-
-**Business table** (source of truth, in a relational DB):
-
-| Column | Type |
-|---|---|
-| business_id (PK) | bigint |
-| name | varchar |
-| address, city, country | varchar |
-| latitude, longitude | double |
-| category, hours, … | various |
-
-**Geospatial index table** (geohash approach):
-
-| Column | Type | Notes |
-|---|---|---|
-| geohash | varchar | indexed; e.g., length 6 |
-| business_id | bigint | FK to business |
-
-Index on `geohash` enables prefix range scans. One business maps to one (or, for robustness, several precision-level) geohash rows.
-
-### Read path (search)
-
-1. User sends `(lat, long, radius)`.
-2. LBS computes the geohash prefix for that radius and queries the index (plus the 8 neighbors).
-3. Returns candidate `business_id`s.
-4. Optionally re-rank/filter by **true geodesic distance** (Haversine) and radius, since cells are approximate.
-5. Hydrate details from the Business Service / business DB (often cached).
-
-### Scaling the read path
-
-- The geospatial **index is small and read-only**, so **replicate it widely** and cache it. Reads scale by adding read replicas / cache nodes behind the LBS.
-- **Cache** the index in Redis; cache popular business details. Because business data changes rarely, cache hit rates are very high and TTLs can be long.
-- LBS is **stateless** → autoscale horizontally behind the load balancer.
-
-### Scaling the write / storage path
-
-- 200M businesses fit in a single well-provisioned relational DB, but for headroom **shard** the business DB by `business_id`.
-- Use a **primary for writes** and **read replicas** for detail reads.
-- When a business is added/updated/deleted, update both the business table and the geospatial index (the index update can be **asynchronous** since real-time reflection isn't required).
-
-### Consistency
-
-- Eventual consistency is acceptable: a newly added business appearing in search after a short delay is fine. This relaxation is what lets us cache and replicate aggressively.
-
-### Choosing the approach
-
-| Criterion | Geohash | Quadtree | Redis Geo |
-|---|---|---|---|
-| Storage | DB column + prefix index | In-memory tree | In-memory sorted set |
-| Adapts to density | No (fixed precision) | Yes | No |
-| Ease of implementation | High (just strings + LIKE) | Medium | Highest (built-in) |
-| Update cost | Low | Higher (rebalance) | Low |
-| Best for | Simple radius search, SQL-friendly | Skewed density, k-NN | Fast prod deployment |
-
-A common interview answer: **geohash stored in a relational/Redis index** for simplicity and SQL-friendliness, mentioning quadtree as the adaptive alternative for highly skewed data.
-
----
-
-## Step 4 — Wrap Up
-
-### Summary
-
-- Split into **LBS (read-heavy geospatial search)** and **Business Service (CRUD + details)** because their access patterns differ.
-- The crux is a **geospatial index**; a naive 2D range query scans the whole table, so we encode space into something indexable.
-- **Geohash** (prefix-based, SQL/Redis-friendly) is the recommended baseline; handle **boundary** and **sparse-result** edge cases by querying neighbor cells and reducing precision.
-- **Quadtree** offers density-adaptive subdivision; **Redis Geo** offers a production-ready built-in geohash index; **S2/Hilbert** suits arbitrary region coverage.
-- The workload is **read-heavy with mostly-static data**, so we **replicate and cache the index** widely and accept **eventual consistency** for writes.
-
-### Additional talking points
-
-- **Re-ranking** by rating, popularity, or sponsored placement after the spatial filter.
-- **Multiple precision levels** indexed per business to serve different radii efficiently.
-- **Hot regions** (dense cities) may need finer sharding or dedicated cache nodes.
-- **CDN/edge caching** of popular searches for the lowest latency.
-- **Monitoring**: query latency percentiles, cache hit ratio, index freshness lag.
-
----
-
-# Deep Dive Addendum
-
-The remainder of this chapter is enrichment for interview-grade depth: extended capacity math, ASCII diagrams, trade-off tables, real-world case studies (Yelp, Uber, Tinder, Google Places, Foursquare), failure modes, interviewer Q&A, and a glossary.
-
-## Back-of-the-Envelope Math (Extended)
-
-The chapter's headline assumption — 200M businesses, 5,000 QPS — gives a single concrete picture. Push further to defend the design.
-
-### Step 1 — derive QPS and bandwidth
-
-```
-QPS_search_avg   = 5,000
-QPS_search_peak  ≈ 5× avg = 25,000  (lunchtime, events)
-QPS_writes_avg   ≈ 5,000 / 1000     ≈ 5 writes/sec (1 write per 1000 reads)
-QPS_writes_peak  ≈ 25  (rare; batched index updates)
+```mermaid
+flowchart LR
+    subgraph grid ["3x3 neighbor expansion around the user"]
+        NW["NW cell"] --- N["N cell"] --- NE["NE cell"]
+        W["W cell"] --- U["User cell"] --- E["E cell"]
+        SW["SW cell"] --- S["S cell"] --- SE["SE cell"]
+    end
 ```
 
-The ratio of ~1000:1 reads-to-writes is the defining property. It justifies aggressive caching and eventual consistency.
+**Quadtree** takes the opposite approach: instead of a fixed encoding, it recursively subdivides space *only where points are dense*, giving small cells in crowded areas and large cells in empty ones. Each node covers a bounding box; when a leaf accumulates more than some threshold of points, it splits into four children.
 
-Per-query payload size:
-
-```
-response ≈ 20 businesses × 200 B = 4 KB
-```
-
-Per-second bandwidth at peak:
-
-```
-bandwidth_out = 25,000 × 4 KB = 100 MB/s ≈ 800 Mbps
-```
-
-A single 1 Gbps link covers the entire API tier. The bottleneck is **query latency**, not bandwidth.
-
-### Step 2 — index size
-
-At geohash precision 6 (≈ 1.2 km × 0.6 km cells), how many cells exist? The geohash base-32 grid has 32^6 = ~10^9 possible 6-character cells. Most are empty (oceans, uninhabited). Real count:
-
-```
-active_cells ≈ 10^7  (rough estimate: 10M populated 1km² cells worldwide)
+```mermaid
+flowchart TD
+    R["Root (world bounding box)"] --> Q1["NW quadrant"]
+    R --> Q2["NE quadrant"]
+    R --> Q3["SW quadrant"]
+    R --> Q4["SE quadrant (dense, over 500 points)"]
+    Q4 --> Q4a["NW"]
+    Q4 --> Q4b["NE"]
+    Q4 --> Q4c["SW"]
+    Q4 --> Q4d["SE"]
 ```
 
-Per cell, store `(geohash, business_id)` rows. With 200M businesses spread across 10M cells:
+**Worked example — quadtree memory.** Say we split a leaf once it holds more than 500 businesses. For 40 million listings:
 
 ```
-avg_businesses_per_cell = 200M / 10M = 20 businesses/cell
-total_rows              = 200M (one per business, indexed by primary geohash)
-row_size                ≈ 32 (geohash) + 8 (business_id) + overhead = 64 B
-index_storage           ≈ 200M × 64 B ≈ 12.8 GB
+Minimum leaves     ≈ 40,000,000 / 500        = 80,000 leaves
+Total nodes (leaves + internal, ~4/3 factor) ≈ 80,000 × 4/3 ≈ 106,000 nodes
+Tree structure cost ≈ 106,000 × 100 bytes/node ≈ 10.6 MB
+Business ID storage ≈ 40,000,000 × 8 bytes ≈ 320 MB
 ```
 
-With 8-byte precision geohash (rather than the full 6-character string), the index halves. Either way, the entire geospatial index fits on a single commodity server with RAM to spare.
+The tree skeleton itself is nearly free; the dominant cost is just storing the IDs at the leaves, and the whole structure comfortably fits in memory on a single modern host — the reason to shard it in production is availability and query isolation, not capacity.
 
-### Step 3 — Redis sizing
+Quadtrees adapt beautifully to density but are awkward to shard and rebalance online (a split or merge touches a subtree, not a single independent key), and they don't serialize into a plain database column the way a geohash string does.
 
-If we use Redis Geo with 200M points:
+**Hierarchical cell systems** — Google's S2 (which tiles the sphere using a projected cube and a Hilbert curve for better locality than geohash's Z-order) and Uber's H3 (which tiles the earth in hexagons, avoiding the distortion and neighbor-count irregularity of square cells) — solve the boundary and distortion problems more rigorously than geohash while still producing an indexable cell ID. They cost more engineering complexity to adopt but are the right call once you need consistent neighbor semantics (a hexagon always has exactly 6 neighbors; a square cell's neighbor count and adjacency get weird at certain grid boundaries) or true great-circle distance accuracy at global scale.
 
-```
-52-bit score           = 8 B
-business_id            = 8 B
-member name (id)       = 8 B
-overhead               ≈ 16 B per entry
-total Redis memory     ≈ 200M × 40 B ≈ 8 GB
-```
+### Read path, hot cells, and the QPS math behind it
 
-A single Redis Enterprise node or 3-node cluster comfortably handles 8 GB of data with replication. The 52-bit geohash fits in a Redis sorted-set score (double precision gives 52 bits of mantissa).
+The chosen read path: convert the caller's coordinates into a geohash cell at the target precision, look up that cell plus its 8 neighbors, union the candidate business IDs, fetch their exact coordinates, compute true distance (haversine, not flat Euclidean — flat distance formulas get measurably wrong once you're tens of kilometers apart), sort, and truncate to `K`.
 
-### Step 4 — query latency budget
-
-For a 100 ms target:
-
-| Step | Budget |
-|---|---|
-| Network to LBS | 5-15 ms |
-| LBS compute (geohash + query plan) | <1 ms |
-| Index lookup (Redis) | 1-3 ms |
-| 8-neighbor expansion | 1-5 ms |
-| Re-rank by true distance | 1-5 ms |
-| Hydrate business details (cache hit) | 5-15 ms |
-| Network back to client | 5-15 ms |
-| **Total (cache hit)** | **20-60 ms** |
-| Hydrate business details (cache miss) | 20-50 ms |
-| **Total (cache miss)** | **35-110 ms** |
-
-A 100 ms target is achievable when the index and details cache hit; a cache miss pushes you to the edge of SLO.
-
-### Step 5 — write amplification on index updates
-
-When a business moves (rare but happens):
-
-```
-business table     : 1 row updated
-geohash index      : old geohash row deleted + new geohash row inserted
-dedup cache        : TTL expires, no action
-detail cache       : invalidated, refilled on next read
+```mermaid
+flowchart LR
+    Q["User (lat, lng), radius"] --> H["Encode to geohash, precision 6"]
+    H --> N["Look up cell + 8 neighbors"]
+    N --> C["Union candidate business IDs"]
+    C --> D["Fetch coordinates + metadata"]
+    D --> R["Haversine distance, sort, take top K"]
 ```
 
-Total: 4-5 small writes per business move. With 5 writes/sec aggregate, this is invisible load. Even at 1000 writes/sec (a bad batch importer), it's well within DB capacity.
-
-### Step 6 — global scale
-
-If we generalize to "places of interest" rather than just businesses (adding parks, landmarks, transit stations), the count roughly 10×s:
+**Worked example — read QPS at the index layer.** Each incoming search fans out to 9 cells:
 
 ```
-places_worldwide   ≈ 2 × 10^9
-geohash index      ≈ 130 GB
-Redis memory       ≈ 80 GB
+Peak search QPS         = 4,440
+Cell lookups per search = 9
+Effective cell lookups  = 4,440 × 9 ≈ 40,000 lookups/sec
 ```
 
-At this scale, the index no longer fits on one Redis node but is still well within a small cluster. Sharding by region (one Redis cluster per continent) is the natural break.
-
----
-
-## ASCII Architecture Diagrams
-
-### Diagram 1 — End-to-end proximity search
+That 40,000/sec number is what actually has to be served fast, not the 4,440 top-level requests. This is exactly where caching earns its keep: city centers, transit hubs, and popular neighborhoods are **hot cells** — a small number of geohash prefixes account for a disproportionate share of traffic (the classic long-tail skew you see in any location-based product). Caching the hottest few thousand cells in Redis, with a TTL long enough to absorb bursts but short enough to respect the freshness SLA, typically pushes hit rates above 90% in practice:
 
 ```
-   Client (mobile)                  LBS                          Backends
-        │                            │                              │
-        │  GET /search?lat=…&lon=…   │                              │
-        │  &radius=2000              │                              │
-        │───────────────────────────▶│                              │
-        │                            │                              │
-        │                            │ 1. compute geohash + radius  │
-        │                            │    + 8 neighbors              │
-        │                            │                              │
-        │                            │ 2. ZRANGEBYSCORE geohash:6*  │
-        │                            │─────────────────────────────▶│ Redis
-        │                            │◀──── candidate IDs ──────────│
-        │                            │                              │
-        │                            │ 3. filter by Haversine       │
-        │                            │    (true distance ≤ radius)  │
-        │                            │                              │
-        │                            │ 4. MGET business:{id}        │
-        │                            │─────────────────────────────▶│ Redis (details cache)
-        │                            │◀─── JSON per business ───────│
-        │                            │                              │
-        │                            │ 5. (cache miss) hydrate from │
-        │                            │    business DB                │
-        │                            │─────────────────────────────▶│ Postgres
-        │                            │◀─────────────────────────────│
-        │                            │                              │
-        │◀─── JSON: 20 businesses ────│                              │
+Cache hit ratio      = 90%
+Lookups reaching shards = 40,000 × (1 - 0.90) = 4,000 lookups/sec
 ```
 
-### Diagram 2 — Geohash cell layout (8-neighbor expansion)
+4,000 lookups/sec spread across a handful of index shard replicas, each comfortably capable of 5,000-10,000 simple key lookups/sec, is a solved problem — the entire design exists to turn an unmanageable fan-out into a manageable, cacheable one. Skip the neighbor-cell caching layer and you're serving the full 40,000/sec from cold storage, which is where P99 latency budgets quietly die.
 
-```
-   The user's location falls in cell "9q8yy" (center).
-   Boundary problem: a business 50 m away might be in a
-   neighboring cell with a different prefix.
+### Write path, index rebuilds, and sharding the index
 
-              ┌────────┬────────┬────────┐
-              │ 9q8yv  │ 9q8yw  │ 9q8yx  │
-              ├────────┼────────┼────────┤
-              │ 9q8yt  │ 9q8yy  │ 9q8yz  │
-              │        │  YOU   │        │
-              ├────────┼────────┼────────┤
-              │ 9q8ys  │ 9q8yr  │ 9q8yq  │
-              └────────┴────────┴────────┘
+Writes are rare (tens of QPS) but they can't be allowed to touch the hot read path synchronously — recomputing a geohash and updating a shard on every write, inline with the read traffic, would mean read and write load compete for the same lock on the same hot structure.
 
-   Query: SELECT * FROM geo_index
-          WHERE geohash IN (
-            '9q8yy', '9q8yz', '9q8yw', '9q8yx',
-            '9q8yt', '9q8yv', '9q8ys', '9q8yr',
-            '9q8yq'
-          )
-   Then filter by Haversine(lat, lon, business_lat, business_lon) ≤ radius
+```mermaid
+sequenceDiagram
+    participant O as Business owner
+    participant W as Write API
+    participant DB as Business DB
+    participant Q as Change queue
+    participant IB as Index builder
+    participant IDX as Geo index shards
+    O->>W: Update business location
+    W->>DB: Persist new lat/lng
+    DB->>Q: Emit change event
+    Q->>IB: Deliver event
+    IB->>IDX: Upsert new cell entry
+    IB->>IDX: Remove stale cell entry
 ```
 
-### Diagram 3 — Quadtree subdivision (adaptive)
+The business DB stays the single source of truth, keyed by business ID, and is trivially consistent for owner-facing reads ("did my edit save?"). The **index builder** is a separate worker pool consuming a change stream — it recomputes the geohash (or quadtree leaf) for the new coordinates, upserts the business ID into the new cell's posting list, and removes it from the old cell if the location changed enough to cross a cell boundary. This is also where you enforce the 5-minute freshness SLA: track consumer lag on the change queue and alert if it exceeds a few minutes.
 
-```
-   World
-     │
-     ├── N. America
-     │      │
-     │      ├── East Coast (dense)        ← splits deeper
-     │      │      │
-     │      │      ├── NYC                ← ~50 businesses
-     │      │      ├── Boston             ← ~30 businesses
-     │      │      └── Philadelphia       ← ~40 businesses
-     │      │
-     │      └── West (sparse)             ← stays one node
-     │             └── Wyoming            ← ~5 businesses
-     │
-     ├── Europe
-     │      │
-     │      ├── London area (very dense)
-     │      │      │
-     │      │      ├── Central London     ← ~200 businesses
-     │      │      │      │
-     │      │      │      ├── Soho        ← ~80 businesses (split)
-     │      │      │      └── Shoreditch  ← ~70 businesses (split)
-     │      │      └── Greater London    ← ~30 businesses
-     │      │
-     │      └── Rural Spain              ← ~3 businesses (one node)
-     │
-     └── Pacific (mostly water)          ← stays one node
+Sharding the geo index itself is done by hashing the geohash *prefix* (not the full key) across shards, so that geographically close cells land on different shards — this deliberately spreads a hot city's traffic across the cluster rather than dedicating one shard to one metro area and letting it become a hotspot.
+
+```mermaid
+flowchart LR
+    A["Geohash prefix (2 chars)"] --> B["Consistent hash function"]
+    B --> C["Shard 1"]
+    B --> D["Shard 2"]
+    B --> E["Shard 3"]
+    B --> F["Shard N"]
 ```
 
-### Diagram 4 — Write path (owner adds a business)
+The alternative — sharding by contiguous geography, e.g., "shard 1 owns North America" — is simpler to reason about but reintroduces the density problem at the shard level: some geographic shards will always run hotter than others, and resharding to rebalance is a much bigger operation than reshuffling a hash ring.
 
-```
-   Owner                API GW          Business DB         Geo Index Updater
-     │                    │                  │                       │
-     │ POST /businesses   │                  │                       │
-     │───────────────────▶│                  │                       │
-     │                    │ BEGIN            │                       │
-     │                    │─────────────────▶│                       │
-     │                    │ INSERT           │                       │
-     │                    │─────────────────▶│                       │
-     │                    │ COMMIT           │                       │
-     │                    │◀─────────────────│                       │
-     │                    │  enqueue (biz)   │                       │
-     │                    │─────────────────────────────────────────▶│
-     │                    │                                          │
-     │◀── 201 Created ────│                  │                       │
-     │                    │                                          │
-     │                    │                       compute geohash    │
-     │                    │                       INSERT into        │
-     │                    │                       geo_index          │
-     │                    │                                          │
-     │                    │                       invalidate        │
-     │                    │                       details cache      │
-     │                    │                                          │
-     │                    │◀──────── ack ───────────────────────────│
-     │                    │                                          │
-     │  (search now       │                                          │
-     │   returns new biz  │                                          │
-     │   within seconds)  │                                          │
-```
+## Trade-offs
 
----
+| Approach | Query pattern | Latency | Implementation complexity | Storage cost | Consistency model | Ops burden |
+|---|---|---|---|---|---|---|
+| Naive lat/lng range scan (B-tree) | Bounding box + post-filter | Poor at scale, degrades with density | Lowest — no new infra | Lowest | Strong (reads hit source of truth) | Low, until it falls over |
+| Geohash (string prefix index) | Cell + 8-neighbor union | Good, cacheable | Low — encodes to existing string/sorted-set indexes | Low | Eventual (async index) | Moderate — must handle boundary cases explicitly |
+| Quadtree | Adaptive spatial subdivision | Good, naturally density-aware | Higher — custom structure, harder to shard/rebalance | Low (structure is cheap; IDs dominate) | Eventual | Higher — online rebalancing is nontrivial |
+| S2 / H3 hierarchical cells | Cell ID + neighbor traversal | Good, most geometrically accurate | Highest — new library, new mental model for the team | Low | Eventual | Moderate once adopted, steep initial learning curve |
 
-## Trade-off Tables
+A second, smaller trade-off worth naming explicitly: synchronous vs. asynchronous index updates on write. Synchronous updates give you zero staleness window but couple read and write latency and make the read path fragile to write spikes. Asynchronous updates (the approach used above) decouple the two paths entirely at the cost of a bounded staleness window — for a proximity search on largely static businesses, that trade is almost always worth it; it stops being worth it the moment you're indexing genuinely real-time moving entities, which is why rideshare-driver-matching systems use a different design.
 
-### Trade-off 1 — Geospatial index choice
+## Failure Modes and Pitfalls
 
-| Index | Memory | Adapt to density | Query latency | Update cost | Best for |
-|---|---|---|---|---|---|
-| Fixed grid | O(cells × density) | No (worst case) | O(cells in radius) | Low | Uniform datasets, prototypes |
-| Geohash | O(businesses) | No (fixed precision) | O(neighbors × businesses/cell) | Low | General radius search |
-| Quadtree | O(businesses) | Yes | O(depth × neighbors) | Higher (rebalance) | Skewed density, k-NN |
-| R-tree | O(businesses) | Yes | O(log N + k) | Higher | Range + k-NN combined |
-| S2 / Hilbert | O(businesses) | Yes (region cover) | O(cover cells) | Medium | Region / polygon queries |
-| Redis Geo | O(businesses) | No | O(log N + k) | Low | Fast to ship, in-memory only |
+- **Boundary blindness.** Forgetting to query neighbor cells (searching only the user's exact geohash cell) silently drops legitimately nearby results just across a cell edge. It's the most common first-implementation bug, and rarely shows up in testing because test coordinates are picked at "nice" points, not near real boundaries.
+- **Wrong precision choice.** Too coarse and every query returns thousands of irrelevant candidates; too fine and a legitimate radius search spans dozens of cells, multiplying fan-out. Precision must match the *typical* requested radius; wildly different supported radii need multiple precision tiers.
+- **Hot cell / hot shard skew.** A stadium during a game or a dense downtown core produces order-of-magnitude more traffic against a handful of cells than the rest of the map combined. Without cell-level caching, that traffic concentrates on whichever shard owns those cells — and it doesn't average out.
+- **Flat-plane distance math.** Using Euclidean distance on raw lat/lng instead of haversine introduces meaningful error past a few kilometers, and breaks outright near the poles or the antimeridian (±180°) — an easy bug to ship since it looks correct for every test case drawn from one city.
+- **Index staleness masquerading as a bug.** An owner edits an address, refreshes, and doesn't see the change — not a bug, but the async rebuild pipeline lagging its SLA, usually from the change-queue consumer falling behind during a spike. Alert on consumer lag directly; don't wait for a support ticket.
+- **Cache stampede on invalidation.** Invalidating a hot cell's cache entry the instant it changes, without a lock or staggered TTL, means the next burst of reads all miss simultaneously and hammer the shard at once. Use jittered TTLs or lock-and-rebuild instead of hard invalidate-on-write for hot cells.
+- **Treating moving points like static ones.** Extend this to live couriers and the write-volume assumption inverts completely — writes become as frequent as reads, and the caching layer that made static search cheap becomes a source of staleness for a use case needing near-real-time accuracy.
 
-### Trade-off 2 — Storage backend
+## Real-World Systems
 
-| Backend | Index latency | Persistence | Replicas | Best for |
-|---|---|---|---|---|
-| Redis (Geo) | 1-5 ms | Optional (AOF/RDB) | Built-in (replicas) | Hot path, ephemeral |
-| Postgres + GIST | 5-50 ms | Yes (WAL) | Streaming replication | Source of truth + ad hoc queries |
-| Elasticsearch (geo_point) | 20-100 ms | Yes | Sharding | Combined search + geo |
-| MySQL + spatial | 5-50 ms | Yes | Group replication | Existing MySQL stack |
-| RocksDB / LevelDB | 5-20 ms | Local | Manual | Embedded / single-node |
-| S2 library + custom store | 5-50 ms | Yes | Per backend | Google-class systems |
+Uber publishes engineering write-ups on **H3**, its open-source hexagonal hierarchical spatial index, built because square-grid systems like geohash have irregular neighbor counts and distorted cell shapes that complicate matching riders to nearby drivers and computing surge zones; H3 is open source and used well beyond Uber today.
 
-### Trade-off 3 — Radius vs k-NN
+Google's **S2 geometry library** underlies spatial indexing in several Google products and has been adopted broadly outside Google too; it projects the sphere onto a cube and orders cells with a Hilbert curve, giving better locality guarantees than a naive Z-order curve, and is a common choice when correctness of neighbor and containment queries at global scale matters more than simplicity.
 
-| Approach | User experience | Latency | Filtering needed |
-|---|---|---|---|
-| Fixed radius (e.g., 5 km) | Predictable | Low | True distance check |
-| k-NN (e.g., nearest 20) | Adapts to density | Higher (must scan further) | Optional |
-| Adaptive radius (expand if <k results) | Best of both | Higher (multiple passes) | True distance check |
-| Tile-based (sliding window) | Map-style | Variable | Heavy |
+**MongoDB** ships a native `2dsphere` index for geospatial queries, letting you store GeoJSON points and run `$near`/`$geoWithin` directly against a document store rather than hand-rolling a geohash scheme — reasonable when your metadata already lives in MongoDB and you don't want a second specialized system.
 
-### Trade-off 4 — Cache freshness
+**Redis** has first-class geospatial commands (`GEOADD`, `GEOSEARCH`) built on sorted sets keyed by a geohash-derived score — essentially a productionized version of the geohash-plus-cache approach in this lesson, and a good reference implementation to read.
 
-| Strategy | Freshness | Cache hit ratio | Best for |
-|---|---|---|---|
-| Long TTL (24 h) | Up to 24 h stale | Very high (>95%) | Static businesses |
-| Short TTL (5 min) | 5 min stale | High (~80%) | Moderately dynamic |
-| Write-through invalidation | Real-time | High (~70%) | Frequently changing |
-| No cache (DB read) | Real-time | 0% | Low-QPS / cold cache |
-
-### Trade-off 5 — Boundary handling
-
-| Approach | Correctness | Cost | Best for |
-|---|---|---|---|
-| 8-neighbor expansion | Correct within geohash boundary | ~9× query cost | Standard |
-| 24-neighbor (for big radius) | Correct for very large radii | ~25× query cost | Large radius |
-| Pre-filter by bounding box + true distance | Correct, cheaper for sparse areas | 2× | Production |
-| Hilbert / S2 cover | Correct for any shape | Region-dependent | Polygon queries |
-
----
-
-## Real-World Case Studies
-
-### Case Study 1 — Yelp's proximity search
-
-Yelp's engineering blog and conference talks describe their proximity search as a multi-stage pipeline:
-
-1. **Stage 1: geospatial prefilter** using a tile-based index. The world is divided into ~10 million tiles (~1 km²); each tile is a primary key in a custom distributed store.
-2. **Stage 2: candidate expansion**. From the user's tile, expand to all tiles overlapping the search radius (typically 9-25 tiles).
-3. **Stage 3: re-rank**. Apply Haversine distance, then sort by Yelp's **ranking signal** (rating, review count, recency, "not a competitor" filter, sponsored placement).
-4. **Stage 4: hydrate** business details from a separate cache tier.
-
-Yelp's distinctive contribution: the **business-detail caching is per-region** so a "popular SF restaurant" is hot in SF but cold in NYC. This is a great interview answer because it shows awareness that **the index and the detail cache are different beasts**.
-
-### Case Study 2 — Uber's geohash grid
-
-Uber has published extensively on its **geospatial indexing for dispatch**:
-
-- **Geohash precision 6** (about 1.2 km × 0.6 km) for the citywide index.
-- **Hexagonal grid** for finer-grained supply/demand matching (H3, Uber's open-source library).
-- **Two-tier index**: city → geohash → hex. Each tier has different QPS and freshness requirements.
-
-Why Uber uses hexagons (H3) instead of squares (geohash):
-
-- Hexagons have **6 neighbors** vs. 8 for squares, but more importantly, **all 6 neighbors are equidistant**, which simplifies distance calculations.
-- Hexagons tile the plane without gaps; squares have ambiguity at corners.
-
-The H3 library (open-sourced 2018) is the canonical example of an **adaptive geospatial index** purpose-built for ride-sharing.
-
-### Case Study 3 — Tinder's location
-
-Tinder's matching requires **"find people near me"** for millions of active users, but with two critical differences from a Yelp-style service:
-
-- **Moving users**: people change location constantly, so the index cannot be precomputed and must update in real time.
-- **Privacy**: a user should not appear in searches outside their stated radius.
-
-Tinder's solution (described in their engineering blog and recruiting talks):
-
-- **Geohash precision 5-6** for the user-location index.
-- **In-memory index** keyed by geohash; updated on every location change (every few minutes per user).
-- **Privacy filter** at query time: the server enforces "caller's stated distance ≥ distance between caller and target."
-
-The interview angle: Tinder is the case study for **mobile / moving-object indexes** where the data is dynamic and the index cannot be precomputed.
-
-### Case Study 4 — Google Places API
-
-Google Places API is the closest production analog to the chapter's problem:
-
-- Uses **Google S2** internally (publicly documented in Google's S2 library).
-- Supports both **radius search** (`nearbysearch`) and **text search** (`textsearch`).
-- Returns place IDs, which can be hydrated via the Place Details API.
-- Combines **geospatial** and **textual relevance** ranking; the ranking model is proprietary but documented in Google's public talks.
-
-The S2 library maps the sphere to a Hilbert space-filling curve at multiple resolutions (cell levels 0-30). Each level corresponds to a different cell size; the library supports region cover queries natively (returning all cells covering a given shape).
-
-### Case Study 5 — Foursquare's POI pipeline
-
-Foursquare operates one of the largest POI databases (places of interest):
-
-- **Source data**: a mix of user contributions, OSM imports, and venue-owner claims.
-- **Geospatial index**: Foursquare uses a **PostgreSQL + PostGIS** deployment; PostGIS provides GIST-based spatial indexes natively.
-- **Place matching**: when a user "checks in," Foursquare must resolve the lat/long to a venue; this is a separate **reverse-geocoding** service that uses the same geospatial index.
-- **Pipelines**: POI updates flow through Kafka; consumers update the index and the place details in near-real-time.
-
-The Foursquare case study is the canonical reference for **open-source geospatial** at scale: PostGIS handles hundreds of millions of points with proper indexing and tuning.
-
----
-
-## Common Pitfalls & Failure Modes
-
-### Pitfall 1 — 2D B-tree on lat/long is not a spatial index
-
-A common rookie mistake: creating two B-tree indexes (one on `lat`, one on `long`) and assuming the database will use both for a radius query. It will not — it picks one. The result is a full scan of the larger of the two indexes (or a bitmap intersection that ends up scanning half the table). **Mitigation**: use a real spatial index (GIST, geohash, quadtree).
-
-### Pitfall 2 — Geohash boundary problem
-
-Two businesses 50 m apart fall in different geohash cells with **no shared prefix** because they straddle a quadrant boundary. Naively querying only the user's geohash misses them. **Mitigation**: always expand to the 8 (or 24) neighbors and filter by true distance.
-
-### Pitfall 3 — Geohash precision mismatch
-
-If the user searches for "within 200 m" but the geohash precision is 6 (cells of 1.2 km), every cell returned is ~6× the requested radius — you pull 36× the data and filter most of it out. **Mitigation**: choose the geohash precision to match the requested radius. At precision 7 (~150 m cells), a 200 m search returns ~9 cells.
-
-### Pitfall 4 — Pole and antimeridian distortion
-
-Geohash cells get stretched near the poles and have severe distortion near the antimeridian (180° longitude). A "cell" at the pole is essentially a triangle. **Mitigation**: for global systems, use a library that handles spherical geometry (S2, H3) rather than raw geohash.
-
-### Pitfall 5 — Cache stampede on cold cache
-
-After a cache eviction, the first request to each cell hits the DB and triggers a flood of queries. **Mitigation**: **request coalescing** (single-flight), **negative caching** of empty cells, and **pre-warming** the cache on deploy.
-
-### Pitfall 6 — Stale cache for closed businesses
-
-A business closes, but the detail cache holds the stale "open" status for hours. **Mitigation**: explicit invalidation on business updates; lower TTL for fast-changing fields; per-field caching with field-level invalidation.
-
-### Pitfall 7 — Hot region overload
-
-During lunch on a sunny day in Manhattan, the LBS tier behind the Manhattan geographic tile saturates. **Mitigation**: **geographic sharding** of the LBS tier; finer-grained sharding in dense cities; rate limiting per tile.
-
-### Pitfall 8 — Haversine vs Euclidean distance
-
-The earth is a sphere; a flat-earth (`sqrt((x2-x1)^2 + (y2-y1)^2)`) distance is wrong by up to 0.5% at mid-latitudes and much more near the poles. **Mitigation**: always use the **Haversine formula** for distance, or better, use a library that handles spherical geometry (geographiclib, S2).
-
-### Pitfall 9 — Index explosion with high precision
-
-A geohash precision of 8 (cell size ~38 m × 19 m) means **32^8 = ~10^12 cells**. Most are empty, but indexing all of them is wasteful. **Mitigation**: store only cells that contain at least one business; use a sparse representation.
-
----
+**Elasticsearch** offers `geo_point` fields with `geohash_grid` aggregations, commonly used for map-based pin clustering, illustrating that geohash's prefix property is useful for more than radius search alone — the same structure supports variable-resolution map clustering.
 
 ## Interview Q&A
 
-**Q1 — How do you handle a "near me" search when the user is moving?**
+**Q: Why not just use a relational database's built-in spatial index (like PostGIS) instead of building a custom geohash or quadtree layer?**
+A production-grade spatial extension like PostGIS actually implements the same ideas discussed here (typically an R-tree variant) under the hood, so "use PostGIS" is a legitimate answer if the interviewer is fine with an off-the-shelf solution. The deeper question they're usually probing is whether you understand *why* a plain B-tree fails and what structure replaces it — naming PostGIS without being able to explain that is a red flag.
 
-A: Three answers. (1) **Client-side throttling**: don't fire a search on every GPS tick. Throttle to one search every 5-10 s, or only when the user has moved >100 m. (2) **Server-side caching of recent queries**: cache `(lat_bucket, lon_bucket, radius) → results` for a short TTL; if the user is approximately stationary, the same cached result serves. (3) **Push model**: subscribe the client to "places near my path" rather than "places near my point" — precompute cells along the user's route. This is the right answer for navigation apps.
+**Q: How do you handle a search radius that spans a very large area, like 200 km?**
+Widen the geohash precision (fewer characters) for that request so each cell covers a larger area, keeping the number of cells you fan out to roughly constant regardless of requested radius. Supporting multiple precision tiers selected by requested radius is the standard fix; using one fixed precision for all radii is the mistake.
 
-**Q2 — What if the user wants "nearby" with a variable radius (5 km, 10 km, anywhere)?**
+**Q: What happens if a business is exactly on a geohash cell boundary and the neighbor-cell expansion still misses it?**
+With correct 3x3 (or full ring) neighbor expansion this shouldn't happen for the immediate 8 neighbors, but it can still happen at the edge of that expanded search area itself. The practical mitigation is to slightly over-fetch past the requested radius and filter precisely by true distance after retrieval, rather than trusting cell membership alone as the final answer.
 
-A: Two strategies. (1) **Compute geohash precision to match radius**: precision 5 for 5 km, precision 4 for 20 km, etc. (2) **Tile pyramid**: precompute multiple precision levels per business, so a query can pick the right precision without recomputing. The two strategies compose well: store geohashes at multiple precision levels per business, query the one that matches the user's radius.
+**Q: How would this design change if we needed to track moving entities like delivery couriers instead of static businesses?**
+Write volume would roughly match or exceed read volume, so the async batch-rebuild index pipeline described here becomes the bottleneck. You'd move toward an in-memory, frequently-refreshed spatial structure (or a system purpose-built for this, like a live grid updated on every location ping) and likely relax historical durability guarantees since only current position matters.
 
-**Q3 — How would you make this system global?**
+**Q: How do you keep the geo index consistent across regions if you're running a global deployment?**
+You generally don't insist on strong cross-region consistency — replicate the geo index asynchronously per region and accept that a business edit made in one region takes a little longer to appear in another region's read replica. This mirrors the same eventual-consistency trade-off already made for the single-region index builder, just applied at a larger geographic scope.
 
-A: Three answers. (1) **Geographic sharding**: the LBS tier is sharded by region (continent/country). A query goes to the shard that owns the user's location. (2) **Edge POPs**: deploy LBS replicas close to users; replicate the index per region. (3) **Compliance**: data residency rules differ by jurisdiction; the business DB may need to be partitioned to comply with local law. For a global system, **Google S2** is the right library — it handles spherical geometry correctly and supports region covers.
+**Q: Why choose a hexagonal grid (H3) over a square grid (geohash) if both solve prefix-based indexing?**
+Squares have inconsistent neighbor semantics — a cell's diagonal neighbors are farther away than its edge neighbors, and neighbor count can vary at certain grid seams — while every hexagon has exactly six equidistant neighbors, which simplifies "expand outward by one ring" logic and reduces distance distortion. The cost is a steeper learning curve and less native tooling support compared to a simple string-based geohash.
 
-**Q4 — How do you handle a 10× traffic spike (e.g., during a festival)?**
-
-A: Layered. (1) **Autoscale the LBS tier**: it's stateless, so add boxes. (2) **Pre-warm the cache** for the festival's location in advance. (3) **Reduce query breadth**: temporarily cap the max-radius at 5 km to limit the cells searched per query. (4) **Aggressive client-side caching**: increase the client TTL for the duration of the event. (5) **Rate limiting**: per-IP and per-prefix limits to prevent a single bad actor from saturating the tier.
-
-**Q5 — How would you handle "find me the nearest X" (k-NN) instead of radius?**
-
-A: Three approaches. (1) **k-NN with binary search on radius**: start with a small radius, double until you have k results, then re-rank. (2) **Quadtree traversal**: traverse the quadtree from the root, prioritizing children whose centers are closer; accumulate businesses until you have k. (3) **S2 knn**: Google S2 has a `Closest` API that does this directly. The interview should mention that **k-NN has no natural "geohash prefix" answer**; you must search outward, which is why quadtree / S2 are better fits than fixed-grid geohash.
-
-**Q6 — How do you rank results once you have the candidates?**
-
-A: Multiple signals combined via a learned model. (1) **Distance**: closer is better, but with diminishing returns (so use `1 - exp(-d/d0)` rather than `1/d`). (2) **Rating**: weighted by review count to penalize 5-star ratings from 1 review. (3) **Popularity / click-through rate**: business-agnostic CTR. (4) **Open now**: filter or boost if the business is open at query time. (5) **Sponsored placement**: businesses pay to be featured in specific geo queries. The model is trained on past query → click data; ranking is a separate service from the geospatial prefilter.
-
-**Q7 — How do you handle businesses with multiple locations (chains)?**
-
-A: Two answers. (1) **One business, many place IDs**: the canonical entity is the chain (e.g., Starbucks, Inc.); each location has a separate place_id. (2) **Aggregated results**: queries like "nearby Starbucks" can group by chain_id and return the 3 closest locations. The data model has a `chain_id` column on each business; the index can be queried by chain_id for chain-specific searches.
-
----
+**Q: How would you test that your radius search is actually correct?**
+Build a reference implementation using brute-force haversine distance against every point in a small synthetic dataset, then assert that the indexed search returns the identical result set for a battery of randomized query points — including ones deliberately placed near geohash cell boundaries and near the antimeridian/poles, since those are exactly the cases naive implementations get wrong.
 
 ## Glossary
 
-| Term | Definition | Common misconception |
+| Term | Common misconception | Precise definition |
 |---|---|---|
-| Geohash | Base-32 encoding of recursive lat/long subdivision | Adjacent cells can have totally different prefixes at boundaries |
-| Quadtree | Tree that recursively subdivides 2D space into 4 children | "Quadtree = quadhash" — quadtree is a tree structure; quadhash would be a flat encoding |
-| R-tree | Tree for spatial data with arbitrary-shaped bounding boxes | "R-tree = B-tree for 2D" — close, but R-trees group nearby rectangles, not sort by key |
-| Hilbert curve | Space-filling curve mapping 2D to 1D | "Hilbert = Z-order" — both are space-filling curves but with different locality properties |
-| S2 | Google's library for spherical geometry; cell-based | "S2 = geohash on a sphere" — S2 is much more; it supports region covers, polygons, knn |
-| H3 | Uber's hierarchical hexagonal grid | "H3 = geohash with hexagons" — H3 is hierarchical (16 resolutions); geohash is recursive |
-| Haversine formula | Great-circle distance on a sphere | "Haversine = exact" — accurate to ~0.5% on Earth; for higher accuracy use Vincenty or S2 |
-| Bounding box | Rectangular region (min lat, max lat, min lon, max lon) | "Bounding box = radius query" — bounding box is rectangular; radius is circular |
-| Region cover | Set of cells covering a region | "Region cover = grid" — covers are computed per query from the region shape |
-| Geofence | Virtual perimeter around a geographic area | "Geofence = radius" — geofences can be any shape; used for triggers, not search |
-| PostGIS | Postgres extension for spatial data | "PostGIS = MySQL spatial" — MySQL spatial is more limited; PostGIS implements the OGC standard |
-| GIST index | Generalized Search Tree; Postgres's spatial index type | "GIST = B-tree" — GIST supports many indexable types (spatial, full-text, ranges) |
-| k-NN | k-nearest neighbors; find the k closest points | "k-NN = radius" — k-NN has no fixed radius; the result set size is fixed |
-| Radius query | Find all points within distance r | "Radius = exact distance" — cell-based approximations introduce error |
-| Tile | A cell on a map (e.g., slippy map tile, S2 cell) | "Tile = pixel" — tiles are vector or raster cells; pixels are raster elements |
-| Slippy map | XYZ tile scheme used by web maps | "Slippy map = projection" — slippy map is a tile naming scheme, not a projection |
-| WGS84 | Standard geodetic datum used by GPS | "WGS84 = lat/lon" — WGS84 is a datum; lat/lon are coordinates |
-| Edge POP | Point of presence close to users | "POP = data center" — POPs are smaller; data centers are full facilities |
-| Single-flight | Pattern that coalesces concurrent identical requests | "Single-flight = cache" — single-flight protects the backend during cache misses |
-| Boundary problem | Two nearby points falling in cells with no shared prefix | Often forgotten in geohash-based designs |
+| Geohash | A hash in the cryptographic sense (fixed-size, non-locality-preserving) | A string encoding of a lat/lng pair produced by interleaving recursively bisected coordinate bits, such that shared prefixes correlate with spatial proximity |
+| Quadtree | A balanced tree like a B-tree, with uniform node sizes | A tree that recursively subdivides 2D space into four quadrants only where point density requires it, giving small cells in dense areas and large cells in sparse ones |
+| S2 cell | Just another name for a geohash cell | A cell from Google's S2 library, which projects the sphere onto a cube face and orders cells along a Hilbert curve for better locality than a Z-order curve |
+| H3 | A square grid system like geohash, just from Uber | Uber's hexagonal hierarchical spatial index, using hexagonal cells specifically to give every cell exactly six equidistant neighbors |
+| Haversine distance | Same thing as Euclidean distance on lat/lng | A formula computing great-circle distance between two points on a sphere, necessary because flat-plane distance formulas are inaccurate on curved earth surfaces at any meaningful scale |
+| Hot cell | A rare, unpredictable edge case | A grid cell or shard that receives disproportionate query traffic due to real-world density (city centers, transit hubs); it's predictable and recurring, not an anomaly |
+| Eventual consistency | The system is "broken" until it catches up | A consistency model where writes propagate to all read paths within a bounded (but nonzero) delay, chosen deliberately here to keep read latency decoupled from write load |
+| Fanout query | A single lookup against a single index entry | A query pattern where one incoming request expands into multiple underlying lookups (e.g., a radius search touching 9 neighboring cells), which is the actual load the backend must be sized for |
+| Bounding box | Equivalent to a radius search | A rectangular region used to over-fetch candidates before precise distance filtering; always larger than the circular area actually wanted, by roughly `4/π` in the simplest case |
+| Change stream | A polling mechanism | An ordered feed of write events (inserts/updates/deletes) emitted by a data store, consumed asynchronously by downstream index builders without requiring the writer to block |
+
+## Further Reading
+
+- [Uber Engineering — H3: Uber's Hexagonal Hierarchical Spatial Index](https://www.uber.com/blog/h3/) — the original write-up on why Uber built a hexagonal grid system instead of using square cells.
+- [S2 Geometry Library documentation](https://s2geometry.io/) — official docs for Google's S2 library, including the cube-projection and Hilbert-curve cell ordering referenced in this lesson.
+- [MongoDB Manual — Geospatial Queries](https://www.mongodb.com/docs/manual/geospatial-queries/) — reference for `2dsphere` indexes and `$near`/`$geoWithin` query semantics.
+- [Redis Documentation — Geospatial commands](https://redis.io/docs/latest/develop/data-types/geospatial/) — shows `GEOADD`/`GEOSEARCH` as a production example of geohash-backed sorted-set indexing.
+- [Elastic — Geohash grid aggregation](https://www.elastic.co/guide/en/elasticsearch/reference/current/search-aggregations-bucket-geohashgrid-aggregation.html) — official docs on using geohash prefixes for map clustering, not just radius search.
+- [Wikipedia — Geohash](https://en.wikipedia.org/wiki/Geohash) — a clear reference for the base32 encoding and bit-interleaving mechanics behind the geohash algorithm.

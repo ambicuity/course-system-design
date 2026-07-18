@@ -1,685 +1,280 @@
 # Design A News Feed System
 
-## Overview
+## The Problem
 
-A news feed system delivers a continuously updating list of content from followed users. This design covers both publishing and retrieval flows for a social media platform similar to Facebook, Instagram, or Twitter.
+You're asked to design the home feed for a social product: the scrolling list of posts a user sees when they open the app. Someone you follow posts a photo, and within a second or two it should show up when your friends open their feed. Simple to say, surprisingly nasty to build at scale, because a news feed sits at the intersection of two workloads that want opposite things.
 
-## Step 1: Problem Understanding and Design Scope
+On one side you have writes: a single post from one author. On the other side you have reads: potentially millions of people whose feeds now need to reflect that post, each shaped by a *different* social graph, ranking preference, and set of already-seen items. The naive relational answer — `SELECT * FROM posts WHERE author_id IN (SELECT followee_id FROM follows WHERE follower_id = ?) ORDER BY created_at DESC` — works fine in a demo and falls over once a single account has ten million followers and query volume hits tens of thousands per second. You can't run that join, at that fan-out, at that latency budget, no matter how many indexes you add.
 
-### Clarification Questions and Requirements
+The genuinely hard part isn't storing posts — that's solved. It's deciding *when* to do the expensive work of matching posts to viewers: at write time, at read time, or some blend of the two — then living with the consequences under real traffic skew, where a tiny fraction of accounts produce a huge fraction of the read load. Everything else here — caching, ranking, pagination, deletes — is downstream of that one decision.
 
-**Platform & Features:**
-- Supports both mobile and web applications
-- Core capability: users publish posts and view friends' content
-- Feed sorted in reverse chronological order
-- User capacity: up to 5,000 friends per account
-- Traffic volume: 10 million daily active users
-- Content types: text, images, and videos
+## Requirements and Scope
 
-## Step 2: High-Level Design
+**Functional requirements**
 
-### Two Primary Flows
+- A user can publish a post (text, optionally media attachments) to their followers.
+- A user can view their home feed: a paginated, reverse-chronological or ranked list of posts from accounts they follow.
+- A user can follow / unfollow another account; the feed reflects that change on the next load.
+- A user can like, comment on, or delete their own post, with the feed reflecting edits and deletions promptly.
+- The system supports infinite scroll (cursor-based pagination), not fixed pages.
 
-**Feed Publishing:** Posts written to cache and database; content propagated to friends' feeds
+**Explicitly out of scope** (call this out loud in an interview): the "Explore"/"For You" discovery feed built from content you *don't* follow, direct messages, notification delivery, and search — different systems with different consistency and ranking needs, even sharing infrastructure like the post store.
 
-**News Feed Building:** Aggregates friends' posts in reverse chronological order for display
+**Non-functional requirements, with concrete targets**
 
-### Essential APIs
+- **Scale**: ~85 million daily active users (DAU), ~260 million monthly active users, average follower count ~180, with a long tail of accounts having 5–20 million followers.
+- **Latency**: p99 feed-read latency under 250 ms; publish acknowledgment under 500 ms — the post need not be visible to every follower instantly, but the author needs fast confirmation.
+- **Availability**: 99.95% for reads — a slow or partially stale feed is an acceptable degradation; an app that fails to open is not.
+- **Consistency**: eventual consistency is fine for how quickly a post appears in a *follower's* feed (seconds); the *author's own* view should be strongly consistent, ideally read back from write-path state rather than waiting for fan-out.
+- **Durability**: posts, once acknowledged, must not be lost — durable storage with replication, independent of the feed cache.
 
-**Feed Publishing API**
-```
-POST /v1/me/feed
-Parameters:
-- content: post text
-- auth_token: authentication credential
-```
+**Scoping questions worth asking out loud before you design anything**
 
-**News Feed Retrieval API**
-```
-GET /v1/me/feed
-Parameters:
-- auth_token: authentication credential
-```
+1. Reverse-chronological only, or does ranking/scoring need to be supported from day one?
+2. Is there a maximum follower count we need to special-case, or is the graph roughly uniform?
+3. Do posts support edits, or only creation and deletion?
+4. Is there a "mark as read" concept, or does every app open re-render from the top?
+5. Single region or multi-region with users who follow across regions?
+6. Do we need to support private accounts / blocked users, which change the fan-out audience per post?
 
-### Feed Publishing Architecture Components
+## Back-of-the-Envelope
 
-- **User Layer:** Web browser or mobile app initiating requests
-- **Load Balancer:** Distributes traffic across servers
-- **Web Servers:** Route requests to internal services; enforce authentication and rate limiting
-- **Post Service:** Persists posts in database and cache
-- **Fanout Service:** Delivers content to friends' news feeds via cache
-- **Notification Service:** Alerts friends about new content
+**Worked example: request rates.**
 
-### News Feed Retrieval Architecture
+- DAU: 85,000,000. Assume each active user opens the app and loads the home feed an average of 8 times per day (cold opens plus pull-to-refresh).
+- Daily feed reads = 85,000,000 × 8 = 680,000,000 reads/day → average read QPS ≈ 680,000,000 / 86,400 s ≈ 7,870 QPS.
+- Traffic isn't flat — assume a 4× peak-to-average ratio for evening hours. Peak read QPS ≈ 31,500 QPS.
 
-- **Load Balancer:** Manages incoming traffic
-- **Web Servers:** Direct requests to news feed service
-- **News Feed Service:** Fetches feed from cache layer
-- **News Feed Cache:** Stores post IDs for rapid retrieval
+- Assume 12% of DAU publish at least one post per day, averaging 1.3 posts per publishing user: 85,000,000 × 0.12 × 1.3 ≈ 13,260,000 posts/day.
+- Average write QPS ≈ 13,260,000 / 86,400 ≈ 153 QPS. Even at a generous 6× peak multiplier for posting spikes, that's under 1,000 QPS.
 
-## Step 3: Deep Dive Design
+The takeaway from this arithmetic, and it's the single most important observation in this whole lesson: **reads outnumber writes by roughly 50 to 1.** Any architecture that makes reads cheap at the cost of making writes more expensive is very likely a good trade here — which is exactly the logic behind fan-out-on-write, covered below.
 
-### Feed Publishing Deep Dive
+**Worked example: post storage.**
 
-**Web Server Responsibilities:**
-- Authenticate users via auth_token
-- Enforce rate limiting to prevent spam
-- Validate requests before downstream processing
+- Average post row (text + metadata: author id, timestamp, visibility flag, counters) ≈ 300 bytes; average media reference (a pointer to blob storage, not the media itself) ≈ 150 bytes, present on ~35% of posts. Per-post storage ≈ 300 + (0.35 × 150) ≈ 353 bytes.
+- Daily metadata volume ≈ 13,260,000 × 353 bytes ≈ 4.68 GB/day → annual ≈ 1.7 TB/year before replication, ≈ 5.1 TB/year at 3× replication. Comfortably shardable across a handful of database nodes.
 
-### Fanout Service Strategy
+Media itself is a different story: assume 35% of daily posts carry media, averaging 2.5 MB per original upload (before the CDN generates thumbnails and resized variants). Daily raw media ingest ≈ 13,260,000 × 0.35 × 2.5 MB ≈ 11.6 TB/day — the number that tells you media must live in object storage behind a CDN, never in your primary relational or key-value store.
 
-The fanout process delivers posts to all friends. Two competing models exist:
+**Worked example: feed cache memory** — see the Feed Cache Design deep dive below; it depends on decisions we haven't made yet (how many post IDs to cache per user), so it's worth walking through after fan-out is settled.
 
-**Fanout on Write (Push Model)**
+## High-Level Architecture
 
-Strengths:
-- Real-time feed generation
-- Fast retrieval (pre-computed)
+A concrete request flow ties the pieces together: a publish enters through the API tier, gets durably stored, and then triggers asynchronous fan-out; a read hits a cache of pre-computed IDs and hydrates them into full posts.
 
-Weaknesses:
-- Hotkey problem when users have many friends
-- Wasted resources for inactive users
+```mermaid
+flowchart LR
+    U["Author client"] -->|"POST /posts"| GW["API gateway"]
+    GW --> PUB["Publish service"]
+    PUB --> PSTORE["Post store (sharded DB)"]
+    PUB --> MEDIA["Media upload + CDN"]
+    PUB -->|"enqueue"| Q["Fan-out queue"]
+    Q --> FO["Fan-out workers"]
+    FO --> GRAPH["Social graph service"]
+    FO --> CACHE["Feed cache (per-user ID lists)"]
 
-**Fanout on Read (Pull Model)**
-
-Strengths:
-- Efficient for inactive users
-- No hotkey problem
-
-Weaknesses:
-- Slow feed fetching (on-demand computation)
-
-**Hybrid Approach (Recommended):**
-Deploy push model for typical users; implement pull model for celebrities/high-follower accounts using consistent hashing to distribute load evenly.
-
-### Fanout Service Workflow
-
-1. Retrieve friend IDs from graph database
-2. Fetch friend information from user cache; filter based on settings (muted users, privacy restrictions)
-3. Push friends list and post ID to message queue
-4. Fanout workers process queue messages
-5. Store post ID and user ID pairs in news feed cache
-6. Cache contains only IDs (not full objects) to minimize memory; configurable limits prevent excessive storage
-
-**Cache Structure:** News feed cache maintains `<post_id, user_id>` mappings, with newest posts appended first.
-
-### News Feed Retrieval Deep Dive
-
-**Retrieval Flow:**
-
-1. User sends `/v1/me/feed` request
-2. Load balancer routes to web servers
-3. Web servers invoke news feed service
-4. Service retrieves post IDs from news feed cache
-5. Service fetches complete user and post objects from respective caches
-6. Missing data fetched from databases (post DB, user DB)
-7. Fully populated feed returned as JSON to client
-8. Media content (images, videos) served via CDN for performance
-
-### Cache Architecture (5-Layer Model)
-
-| Layer | Purpose | Details |
-|-------|---------|---------|
-| News Feed | Feed composition | Stores post IDs |
-| Content | Post data | Hot cache for popular content; separate tier for normal content |
-| Social Graph | Relationships | Stores follower/following data |
-| Action | User interactions | Tracks likes, replies, other engagements |
-| Counters | Metrics | Like counts, reply counts, follower counts |
-
-## Step 4: Conclusion and Scalability Considerations
-
-### Database Scaling Topics
-
-- Vertical vs. horizontal scaling tradeoffs
-- SQL vs. NoSQL selection criteria
-- Master-slave replication architecture
-- Read replica deployment
-- Consistency model selection
-- Database sharding strategies
-
-### Additional Design Considerations
-
-- Maintain stateless web tier
-- Maximize caching at all layers
-- Deploy multiple data centers
-- Use message queues for loose coupling
-- Monitor key metrics: peak hour QPS, feed refresh latency
-
----
-
-**References:**
-- Facebook Help: How News Feed Works
-- Neo4j and SQL Server friend-of-friend recommendation techniques
-
----
-
-## Step 5: Back-of-the-Envelope Math
-
-### Volumes and rates (chapter baseline, 10M DAU)
-
-```
-DAU:                10M
-Avg posts/user/day: 1 post / day   (active posters are ~10% of DAU)
-  → ~1M posts / day
-  → ~12 posts / s average
-  → peak: ~120 posts / s   (10× average)
-
-Reads (feed fetches):
-  Avg feed opens: 5 / DAU / day   = 50M feed reads / day
-  = 50 × 10^6 / 86,400 ≈ 580 feed reads / s average
-  Peak: 5,800 reads / s
-
-If 10% of users have 500 friends (mid-tier), 0.1% have 5,000 friends:
-  Avg fanout per post = 200 friends  (weighted: 90% × 50 + 9% × 500 + 0.1% × 5,000)
-  → 1M posts × 200 = 200M feed entries / day
-  → 2,300 feed entries / s average
+    R["Reader client"] -->|"GET /feed"| GW
+    GW --> FEED["Feed service"]
+    FEED --> CACHE
+    FEED --> RANK["Ranking service"]
+    FEED --> HYD["Hydration: post store + media"]
+    HYD --> R
 ```
 
-### Storage sizing
+**Components and data flow:**
+
+- **API gateway** terminates TLS, does auth, and applies per-user rate limiting so a single abusive client can't hammer the fan-out path.
+- **Publish service** validates the post, writes it durably to the **post store** first, kicks off media upload plus CDN invalidation, then enqueues an async fan-out job. Acknowledging the author after the durable write but before fan-out completes is what gives fast publish latency without sacrificing durability.
+- **Fan-out queue and workers** consume jobs, look up the author's followers from the **social graph service**, and push the new post ID into each follower's entry in the **feed cache** — the write-amplification step, discussed below.
+- **Feed cache** stores, per user, a bounded list of recent post IDs (not full bodies). This is what makes reads cheap: a lookup plus batch hydration, not a graph traversal.
+- **Feed service** on the read path pulls the ID list from cache, asks the **ranking service** to score or re-order it (or skips this for pure reverse-chron), then **hydrates** into full post content and returns a page.
+- **Social graph service** owns follow/unfollow edges and answers "who follows author X," backed by its own store optimized for adjacency queries, separate from the post store.
+
+## Deep Dives
+
+### Publish and read APIs
+
+Keep the API surface boring — the interesting engineering is elsewhere.
 
 ```
-Per feed entry:    post_id (8 B) + user_id (8 B) + author_id (8 B) + ts (4 B) = 28 B
-                   but practical serialized size with overhead = ~50 B
-                   With 5,000 max feed entries per user cache: 250 KB / user
+POST /v1/posts
+  body: { text, media_ids[], visibility }
+  returns: { post_id, created_at, status: "accepted" }
 
-Total feed cache entries:
-  200M entries/day × 50 B = 10 GB / day
-  Trim cache to 1,000 entries / user:
-    10M users × 1,000 × 50 B = 500 GB resident cache
-  Trim cache to 500 entries / user (default):
-    10M × 500 × 50 B = 250 GB resident cache
-
-Post storage (content + metadata):
-  Avg post: 200 B text + ~2 MB media (image or short video)
-  1M posts / day × 2 MB = 2 TB / day = 730 TB / year
-
-User / social graph:
-  10M users × (profile 1 KB + social-graph 200 KB bidirectional) ≈ 2 TB resident
-  Trim to "active" subgraph in cache, fall through to graph DB on miss
+GET /v1/feed?cursor=<opaque_token>&limit=20
+  returns: { posts: [...], next_cursor: <opaque_token> }
 ```
 
-### Fanout work and compute
+Two details matter more than they look:
 
-```
-Per-post fanout work:
-  Read friend list:   1 query  ~5 ms
-  Filter by prefs:    in-memory
-  Enqueue N messages: ~1 ms per 1K
-  Worker fanout writes: ~10 µs per feed entry (Memcached SET)
+1. **`status: "accepted"` instead of `"published"`.** The client should treat the response as "durably stored, fan-out in progress," not "visible to everyone right now." If the author-side UI needs to show the post immediately, serve it from a fast path that reads the author's own recent posts directly, rather than waiting on their own fan-out job.
+2. **Cursor, never offset.** `GET /feed?page=4&limit=20` breaks the moment new posts get inserted ahead of page 4 — you'll skip or duplicate items. An opaque cursor (an encoded timestamp + post ID, or a position in the cached ID list) stays stable under concurrent inserts. More in the pagination section below.
 
-200M feed entries / day ÷ 86,400 s ≈ 2,300 writes / s average
-Peak: 23K writes / s
+### Fan-out-on-write vs. fan-out-on-read, and the hybrid answer for high-follower accounts
 
-Each worker handles ~1K writes / s (single-threaded).
-Need ~25 fanout workers at peak; double for headroom and retry load.
-```
+This is the crux of the whole design. There are two honest strategies and one pragmatic blend.
 
-### ML ranking cost (where production systems spend)
+**Fan-out-on-write (push):** when a post is created, the async workers above immediately write the post ID into every follower's feed cache. A read is then just "look up my cache entry" — O(1), regardless of how many people the reader follows.
 
-```
-Candidate generation (fanout-on-write provides ~500 candidates):
-  Lightweight model, ~5 ms / request
-  → 5,800 reads/s × 5 ms = 29K CPU-s/s = ~30 cores
+**Fan-out-on-read (pull):** do nothing at write time beyond storing the post. When a user opens their feed, fetch recent posts from every account they follow, merge, sort, and return — O(1) write, but O(followee count) read, fanning in across potentially hundreds of shards.
 
-Full ranker (50–200 features, DNN):
-  ~50 ms / request on a single GPU/CPU
-  → 5,800 × 50 ms = 290K ms/s = 290 CPU cores  (or 2–3 GPUs at ~10× throughput)
+A sequence diagram makes the write-time cost of the push model explicit — one publish becomes many cache writes.
 
-If using fan-out-on-read, candidate generation itself becomes the dominant cost
-because every read recomputes the candidate set.
-```
+```mermaid
+sequenceDiagram
+    participant A as Author
+    participant P as Publish service
+    participant G as Graph service
+    participant W as Fan-out worker
+    participant C as Feed cache
 
-### Capacity ladder (powers of 2)
-
-```
-Order-of-magnitude growth:
-  10× to 100M DAU:
-    - feed entries/day: 2B → 20B
-    - cache: ~2.5 TB resident
-    - post media: 7.3 PB / year
-    - workers: 250 fanout, 1K read
-
-  100× to 1B DAU (Twitter / Meta scale):
-    - feed entries/day: 20B → 200B
-    - post media: 73 PB / year
-    - ranking infra: 100s of GPUs
-    - separate cache tier for "celebrities" (millions of followers)
-    - dedicated discovery + ranking + retrieval microservices
+    A->>P: New post
+    P->>P: Persist to post store
+    P-->>A: 202 accepted
+    P->>W: Enqueue fan-out job
+    W->>G: Get followers of author
+    G-->>W: Follower ID list
+    loop for each follower shard
+        W->>C: Append post ID to follower feed
+    end
 ```
 
----
+**Worked example: cost comparison.** Take a typical author with 180 followers, and recall roughly 13.26 million posts/day.
 
-## Step 6: ASCII Architecture Diagrams
+- *Push cost*: each post triggers one cache write per follower. Total ≈ 13,260,000 × 180 ≈ 2.39 billion writes/day, or ≈ 27,600 writes/sec average — a lot, but they're cheap, single-key appends that a store like Redis handles at high throughput per node, easily sharded by follower ID.
+- *Pull cost*: each of the 680 million daily feed reads has to fan out across ~180 followees and merge results: 680,000,000 × 180 ≈ 122.4 billion followee-lookups/day — roughly 50× more total lookup work than the push model's writes, and critically, *on the critical path of every read*, where our latency budget is 250 ms p99.
 
-### 6.1 — End-to-end publish + fanout
+This is why fan-out-on-write wins the common case: it trades a large volume of cheap, async, off-critical-path writes for a small volume of expensive, on-critical-path reads — and reads already outnumber writes 50 to 1.
 
-```
-   ┌────────────────────────┐
-   │   Client (Mobile/Web)  │
-   └────────────┬───────────┘
-                │  POST /v1/me/feed
-                ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                    Web Tier (stateless)                  │
-   │  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
-   │  │  Auth       │  │ Rate-limit  │  │ Spam / abuse     │  │
-   │  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
-   └─────────┼────────────────┼──────────────────┼────────────┘
-             │                │                  │
-             ▼                ▼                  ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                    Post Service                          │
-   │  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
-   │  │  Persist    │  │  Index in   │  │  Enqueue fanout  │  │
-   │  │  Post DB    │  │  Content    │  │  Kafka topic     │  │
-   │  │             │  │  Cache      │  │                  │  │
-   │  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
-   └─────────┼────────────────┼──────────────────┼────────────┘
-             │                │                  │
-             │                │                  ▼
-             │                │      ┌──────────────────────────┐
-             │                │      │   Fanout Workers         │
-             │                │      │  ┌─────────────────────┐ │
-             │                │      │  │ Get friend list     │ │
-             │                │      │  │ Filter prefs/blocks │ │
-             │                │      │  │ Hydrate entries     │ │
-             │                │      │  └──────────┬──────────┘ │
-             │                │      └─────────────┼────────────┘
-             │                │                    │
-             │                │                    ▼
-             │                │      ┌──────────────────────────┐
-             │                │      │  Per-user Feed Cache     │
-             │                │      │  (Redis list, capped)    │
-             │                │      └─────────────┬────────────┘
-             │                ▼                    │
-             │      ┌──────────────────────┐      │
-             │      │  Notification Queue  │      │
-             │      └──────────┬───────────┘      │
-             │                 │                  │
-             ▼                 ▼                  ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │  Post DB │ Content Cache │ Graph DB │ Feed Cache │ Notif │
-   └──────────────────────────────────────────────────────────┘
+**But push breaks down at the tail.** Consider an account with 20 million followers. A single post now means 20 million cache writes — at 5,000 writes/sec per worker shard, over an hour to fully propagate, during which some followers see it and others don't. Pure push doesn't scale to power-law follower distributions, which every real social graph has.
+
+**The hybrid answer**, used in some form by essentially every large feed system: classify accounts by follower count. Ordinary accounts (below some threshold, say 50,000 followers) use fan-out-on-write. High-follower accounts skip fan-out entirely; every reader's feed assembly instead does a lightweight pull just for the small set of high-follower accounts they follow, merging that with cached pushed content. Since almost nobody follows more than a handful of mega-accounts, this pull is cheap per-request even though it happens on the read path.
+
+```mermaid
+flowchart TD
+    P["New post from author"] --> CHECK{"Follower count > threshold?"}
+    CHECK -->|"No: normal account"| PUSH["Fan-out-on-write to follower caches"]
+    CHECK -->|"Yes: celebrity account"| SKIP["Skip fan-out, store post only"]
+    READ["Feed read request"] --> MERGE["Merge cached pushed IDs"]
+    SKIP -.->|"pulled at read time"| MERGE
+    MERGE --> RESULT["Final ordered feed"]
 ```
 
-### 6.2 — End-to-end read (ranked feed)
+### Feed cache design and post storage
+
+The feed cache should store **post IDs and a small amount of ranking metadata, not full post bodies.** This matters enormously for memory footprint and for staying correct when a post is edited or deleted — you never want a stale full copy of content sitting in thousands of per-user caches.
+
+A practical structure per user: a capped, ordered list (Redis sorted set or equivalent) of the most recent N post IDs, scored by timestamp or ranking score, capped at some depth like 1,000 entries — deep enough to cover many pagination sessions without falling back to a cold path.
 
 ```
-   ┌────────────────────────┐
-   │   Client (Mobile/Web)  │
-   └────────────┬───────────┘
-                │  GET /v1/me/feed
-                ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                    Web Tier                              │
-   └────────────────────────┬─────────────────────────────────┘
-                            ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │               News Feed Service                          │
-   │  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
-   │  │ Candidate   │  │ Lightweight │  │ Heavy Ranker     │  │
-   │  │ Generation  │─►│ Filter      │─►│ (DNN, 50–200 fs) │  │
-   │  │ (fanout-    │  │ (block list,│  │                  │  │
-   │  │  on-write   │  │  seen, dedup│  │                  │  │
-   │  │  + celeb    │  │  diversity) │  │                  │  │
-   │  │  pull)      │  │             │  │                  │  │
-   │  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
-   └─────────┼────────────────┼──────────────────┼────────────┘
-             │                │                  │
-             ▼                ▼                  ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │  Hydration step: enrich with user objects, post objects, │
-   │  media URLs, social proof (likes, comments)              │
-   └────────────────────────┬─────────────────────────────────┘
-                            ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │  Response assembly (JSON / Thrift / Protobuf)            │
-   └──────────────────────────────────────────────────────────┘
+ZADD feed:{user_id} {score} {post_id}
+ZREMRANGEBYRANK feed:{user_id} 0 -1001   -- trim to cap
 ```
 
-### 6.3 — Sequence: fanout on write
-
-```
-   Author    PostSrv   PostDB    Kafka     FanoutW    SocialG    FeedCache
-     │           │         │         │          │          │           │
-     │  POST     │         │         │          │          │           │
-     │──────────►│         │         │          │          │           │
-     │           │ INSERT  │         │          │          │           │
-     │           │────────►│         │          │          │           │
-     │           │ OK      │          │          │          │           │
-     │           │◄────────│          │          │          │           │
-     │           │ PRODUCE fanout(postId, authorId)            │           │
-     │           │─────────────────►│          │          │           │
-     │  202      │         │         │          │          │           │
-     │◄──────────│         │         │          │          │           │
-     │           │         │         │ CONSUME  │          │           │
-     │           │         │         │─────────►│          │           │
-     │           │         │         │          │ GET friends          │
-     │           │         │         │          │───────────────────►│
-     │           │         │         │          │ [u_2, u_5, u_7]      │
-     │           │         │         │          │◄──────────────────│
-     │           │         │         │          │ for each:           │
-     │           │         │         │          │   LPUSH feed:u_X postId│
-     │           │         │         │          │────────────────────────────────►
-     │           │         │         │          │  LTRIM feed:u_X 0 999│
-     │           │         │         │          │────────────────────────────────►
-```
-
-### 6.4 — Sequence: fanout on read (celebrity tier)
-
-```
-   Reader   NewsFeedSrv  CandidateG   Ranker   GraphDB   PostDB   PostCache
-     │           │           │          │          │         │          │
-     │ GET feed  │           │          │          │         │          │
-     │──────────►│           │          │          │         │          │
-     │           │ expand:   │          │          │         │          │
-     │           │  followers │          │          │         │          │
-     │           │─────────────────── │          │ QUERY    │         │
-     │           │           │          │─────────►│         │          │
-     │           │           │          │          │         │          │
-     │           │           │          │◄─────────│         │          │
-     │           │           │ for each celebrity:         │          │
-     │           │           │ recent posts               │          │
-     │           │           │ QUERY recent posts         │          │
-     │           │           │────────────────────────────┼────────►│
-     │           │           │           post list        │         │
-     │           │           │◄────────────────────────────┼────────│
-     │           │           │ combine + rank             │          │
-     │           │           │──────────►│                │         │
-     │           │           │  top-N  │                  │         │
-     │           │           │◄─────────│                 │         │
-     │           │ hydrate    │          │                │         │
-     │ 200 + JSON feed       │          │                │         │
-     │◄──────────│           │          │                │         │
-```
-
----
-
-## Step 7: Trade-off Tables
-
-### 7.1 — Fan-out strategies
-
-| Aspect | Fan-out on Write | Fan-out on Read | Hybrid |
-|---|---|---|---|
-| **Read latency** | O(1) cache hit | O(N) graph query | Mixed |
-| **Write cost** | High (N writes per post) | Low (1 write) | Mixed |
-| **Inactive user cost** | Wasted work | Cheap | Cheap |
-| **Celebrity problem** | Severe (millions of writes) | Free | Solved by routing |
-| **Freshness** | Real-time | Stale until query | Mostly real-time |
-| **Cache size** | N × feed entries | Small | Both |
-| **Failure mode** | Lost push = lost entry | Lost read = recomputed | Layered |
-| **Used by** | Twitter (classic), Instagram | Original Facebook News Feed | Twitter post-2016, Meta today |
-
-### 7.2 — Ranking signal families
-
-| Signal family | Examples | Compute cost | Latency contribution |
-|---|---|---|---|
-| **Engagement** | Likes, comments, shares | Low (counters) | 5–10 ms |
-| **Recency** | `1 / (age + 1)` | Trivial | < 1 ms |
-| **Affinity** | Past interactions with author | Medium (graph lookup) | 10–20 ms |
-| **Content** | Topic, language, media type | Low–medium (embeddings) | 5–20 ms |
-| **Diversity** | Author / topic / media diversity | Medium (re-rank) | 5–10 ms |
-| **Negative** | Block, mute, "show less" | Medium | 10 ms |
-| **Trend** | Velocity of engagement in last hour | Medium (stream count) | 10 ms |
-
-### 7.3 — Feed storage shape
-
-| Storage | Use | Pros | Cons |
-|---|---|---|---|
-| **Redis list per user** | Feed timeline (ordered post IDs) | O(1) LPUSH / LRANGE, TTL support | Hot keys, capped at ~10K items |
-| **Redis sorted set (score = ts)** | Time-windowed reads | Score-based filtering | Slightly slower writes |
-| **Cassandra wide row per user** | Massive timelines (millions of items) | Horizontally scalable | Higher read latency |
-| **TAO (Facebook's graph cache)** | Graph + feed at huge scale | Optimized for social access patterns | Bespoke; not generally available |
-| **Postgres + btree on (user_id, ts DESC)** | Small-scale / hybrid | SQL ergonomics | Write amplification at high cardinality |
-| **ClickHouse / event log** | Analytics + cold rebuild | Cheap, columnar | Not for online serving |
-
-### 7.4 — Cache freshness model
-
-| Approach | Stale window | Read cost | Failure mode |
-|---|---|---|---|
-| **Write-through on fanout** | Zero | One read | Coupled to write path |
-| **Read-through with TTL (60 s)** | 60 s | One read + occasional miss | Acceptable |
-| **Refresh-ahead (background)** | Near zero | Warm reads | Background job complexity |
-| **Stale-while-revalidate** | Up to TTL but always serves | Cache hit even on miss | Slightly stale if hot item invalidates |
+**Worked example: feed cache memory.** Suppose we cache 800 post-ID entries per active user (enough for roughly 40 pages of 20 posts), and each sorted-set entry costs about 24 bytes (8-byte post ID/score plus the structure's per-entry overhead).
 
----
+- Per user: 800 × 24 bytes ≈ 19.2 KB.
+- Across 85 million DAU: 85,000,000 × 19.2 KB ≈ 1.63 TB.
+- At roughly 24 GB of usable memory per cache node, that's about 68 nodes, comfortably shardable by user ID hash — a tractable number for an in-memory tier. Caching full post bodies instead (5–10× larger per entry once you include text and media metadata) would push this into the tens of terabytes for no latency benefit, since hydration is fast when it's a batched multi-get by ID.
 
-## Step 8: Real-World Case Studies
+**Post storage** stays a separate, durable, sharded store holding the actual content — text, author reference, timestamp, visibility flag, and a *reference* to media (an object storage key or CDN URL), never the media bytes themselves. Media lives in blob storage behind a CDN with its own lifecycle, decoupled from the post metadata store. Hydration on the read path is a batched lookup across post IDs pulled from the cache — one round trip, not one query per post.
 
-### 8.1 — Twitter timeline (the canonical case study)
+### Ranking vs. reverse-chronological, and consistency expectations
 
-Twitter's timeline architecture has been written about extensively (QCon talks 2013–2017; Twitter Engineering blog; Raffi Krikorian's famous talk).
+Reverse-chronological is the simplest correct baseline: order by `created_at` descending, full stop. It's deterministic and cheap — the cache's sorted-set score *is* the ordering, no extra compute needed.
 
-**Pre-2016 (pure fan-out on write):**
-- Tweet stored in `tweet` service (Cassandra + Manhattan KV).
-- **Fanout service** delivered each tweet to the home timelines of all followers.
-- ~5,000 tweets/s peak; ~150M timeline deliveries / s during big events (World Cup, elections).
-- **BigBird** tier introduced for celebrities: their tweets were stored in a separate "B-tweet" service and merged into the timeline at read time, avoiding the "Taylor Swift tweets" hot-key problem.
+A ranked feed reorders that candidate set by a relevance score (engagement prediction, recency decay, author affinity) computed by a separate ranking service, invoked *after* the candidate set is pulled from cache and *before* hydration, scoring only a few hundred candidates rather than the whole graph. Ranking layers on top of the same candidate-generation pipeline — it does not replace fan-out, it consumes fan-out's output.
 
-**Post-2016 ("earlybird" + ranked timeline):**
-- Switched to a **ranked** timeline using an Earlybird (Lucene-based) index for candidate generation, followed by a lightweight ML ranker.
-- Reduces wasted work for inactive users (no need to materialize a timeline no one reads).
-- Allows personalization — a chronological feed isn't where engagement lives.
+Consistency expectations worth stating explicitly:
 
-**Lessons:**
-- Pure fan-out-on-write is unsustainable past 100M+ DAU; celebrity blow-ups, inactive users, and ranking demands force the move to hybrid.
-- The hybrid split must be **operationally clean** — a single ranked-blend service, not two separate code paths.
+- **Read-your-own-write for the author**: strongly consistent, served from a fast author-local path, not dependent on fan-out completing.
+- **Follower visibility**: eventually consistent, with a target propagation window (say, p99 under 5 seconds) that's acceptable because nobody notices a few seconds' delay before a friend's post appears.
+- **Ranking freshness**: engagement signals feeding the ranking model tolerate staleness of seconds to low minutes; a perfectly fresh score on every read isn't worth the latency cost.
 
-### 8.2 — Facebook News Feed (the original)
+### Pagination, gap handling, and deletes/edits propagation
 
-Facebook's original News Feed (2006) was **fan-out on read**:
-- Posts stored once in `post` table.
-- On read, the server queried all friends' recent posts, merged, sorted, returned.
-- Works well at small scale; collapses past ~50M users because every read becomes a multi-way join.
+**Pagination** must use cursors derived from the feed's own ordering key, not row offsets. A cursor encodes `(score, post_id)` of the last item returned; the next page is "entries with a lower score, tie-broken by post_id" — stable even as new posts get inserted between requests. Because the cache list is capped, very deep scrolling eventually runs off the cached window; fall back to a slower path querying the post store per followee, clearly slower but rare.
 
-**TAO (2013):** Facebook's purpose-built cache layer for the social graph and feed. TAO serves the social graph from in-memory caches with billions of QPS, fan-out is implemented inside TAO as `objects_assoc(user, post)` writes. This is the modern realization of fan-out-on-write at Meta scale.
+**Gap handling**: if a follower was offline when a burst of posts arrived and their cache fell behind (a lagging fan-out worker, a briefly evicted key), the client should never silently show a gap as if nothing were missing. Two workable fixes: stamp each response with a "generated at" watermark so the client detects discontinuity and triggers a background refill; or periodically reconcile a small recent window against the post store, self-healing small gaps without a full rebuild.
 
-**Ranking:** From 2011 onward, Facebook's EdgeRank gave way to ML ranking (hundreds of models, multi-stage ranking). The pipeline is now: candidate generation (graph-based) → light ranker → heavy ranker → re-rank with rules (diversity, integrity).
+**Deletes and edits** need explicit propagation, not just a database update.
 
-### 8.3 — Instagram's ranked feed
+- *Delete*: removing a post from the post store is necessary but not sufficient — the ID may still sit in thousands of cached lists. The cheap fix: leave the dangling ID in caches and have hydration drop any ID that no longer resolves (a tombstone check), instead of actively scrubbing every cache entry.
+- *Edit*: since the cache holds only IDs, an edit requires no cache invalidation — hydration always fetches current content, so edits are visible on the very next read. This is the strongest argument for keeping the cache ID-only: edits and deletes become read-time concerns instead of write-fan-out concerns.
 
-From Instagram Engineering blog:
+## Trade-offs
 
-- **Heavy use of cache-aside pattern** with Redis for the timeline cache. The cache key is `feed:{user_id}` and stores pre-computed post IDs.
-- **Two cache layers:** "feed" (post IDs) and "post" (full post objects). Hydration joins the two.
-- **ML ranking introduced 2016.** Pre-ranking with a lightweight model over ~500 candidates; full DNN ranker over the top 100; rules layer for diversity and integrity.
-- **Story vs Feed distinction.** Stories use a separate pipeline optimized for ephemeral content; feed is the persistent timeline.
-- **Rate-limited fan-out** to prevent a single celebrity post from saturating fanout workers. Workers batch inserts into the per-user cache.
+| Approach | Read latency | Write cost | Complexity | Consistency | Ops burden |
+|---|---|---|---|---|---|
+| Pure fan-out-on-read | High (fan-in per read) | Very low | Low | Naturally fresh | Low, but read scales with follower count |
+| Pure fan-out-on-write | Very low (cache hit) | High, scales with followers | Medium | Eventually consistent (seconds) | Breaks for high-follower accounts |
+| Hybrid (push + pull for celebrities) | Low for nearly all reads | Moderate, capped by threshold | High | Eventually consistent, slight extra variance for celebrities | Requires reclassifying accounts as counts cross the threshold |
+| Cache full post bodies | Very low, no hydration hop | Same as ID-only push | Medium | Edits/deletes need active invalidation | Higher memory footprint |
+| Cache post IDs only (recommended) | Low, one batched hydration call | Same as above | Medium | Edits/deletes handled at read time | Lower memory, simpler invalidation |
 
-### 8.4 — LinkedIn's feed
+## Failure Modes and Pitfalls
 
-LinkedIn's feed uses **fan-out on write** with a deliberate hybrid for "Voyager" (LinkedIn's feed system, 2017+):
+**Thundering herd on a viral post.** An account crosses the celebrity threshold mid-virality — it started small and suddenly gets shared widely. If classification is checked once and rarely refreshed, a formerly-small account can be mid-fan-out when it should already have gotten hybrid treatment, and your workers get buried. Re-evaluate the threshold per-post at publish time using current follower count.
 
-- **Voyager** introduced a stream processing pipeline (Apache Samza) that batches and orders fan-out operations, dramatically reducing the per-tweet cost.
-- **Member-feed** materialized view maintained per member, sharded by member ID.
-- **Celebrity tier** pulled at read time, blended with the materialized feed.
-- **Ranking via LinkedIn's "AI-driven feed"** since 2019, with personalization signals from profile, network, and engagement.
+**Fan-out worker backlog during outages.** If a downstream cache shard goes down or a deploy misbehaves, the fan-out queue keeps growing because writes keep arriving at their steady rate. Without backpressure, the backlog takes hours to drain even after the root cause is fixed, during which propagation latency silently degrades from seconds to hours. Alert on queue depth and worker lag explicitly, not just error rates.
 
-### 8.5 — TikTok's For You feed
+**Hot shard on a mega-account's follower list.** Even in the hybrid model, the read-time pull path for celebrity accounts can become a hot key if millions of readers hit the same lookup simultaneously — cache that path aggressively and separately from the general feed cache.
 
-TikTok is the most aggressive example of **personalized recommendation** in a feed:
+**Treating the cache as the source of truth.** A common mistake: a system where, if the cache entry disappears, the post is effectively gone. The cache must always be reconstructable from the post store plus the social graph, so eviction and cold starts are non-events instead of data-loss incidents.
 
-- **No "follow" graph at the core** — the For You feed is generated from engagement signals (watch time, completion rate, likes, shares, follows).
-- **Pure fan-out-on-read** (pull) — every impression is a ranking over a candidate pool.
-- **Two-stage ranking:** candidate generation via collaborative filtering (typically matrix factorization + embedding lookups over millions of candidate videos), then a multi-task DNN that predicts watch time, like, share, etc.
-- **For You feed latency budget:** ~200 ms end-to-end including network. This is much tighter than the chapter baseline because each request recomputes the candidate set.
-- **Cold-start** solved by exploring popular content and quickly profiling new users from their first interactions.
+**Ignoring the private-account and block-list case.** Fan-out audience isn't just "followers" — it's followers minus anyone blocked, filtered by whether the account is private. Computing audience at fan-out time with stale graph data can leak a post to someone just blocked — worth raising unprompted in an interview.
 
-### 8.6 — Quora's feed (chronological + ranked hybrid)
+## Real-World Systems
 
-Quora blends an answer-ranking model with follow-graph signals:
+Large-scale feed systems across the industry converge on the same core idea covered here — precompute and push for the common case, pull or hybridize for extreme fan-out — even though implementation details differ. Systems handling hundreds of millions of active users generally maintain a dedicated in-memory or SSD-backed tier for per-user timeline materialization, separate from the durable content store, precisely because read volume dwarfs write volume, matching the estimation math above.
 
-- Each user has a candidate set drawn from followed topics and writers.
-- A ranker re-orders these by predicted time-spent and quality.
-- Feed is capped (typ. 50–100 items per session) to encourage quality over volume.
+The "celebrity problem" — a small number of accounts with follower counts orders of magnitude above the median, making naive push infeasible — is a widely discussed pattern across engineering blogs from major social platforms, and the hybrid push/pull split described here is the standard mitigation referenced in public talks and postmortems about timeline architecture.
 
----
+Ranking layers at large feed products are typically built as a separate scoring service consuming candidates generated by the fan-out/caching layer, rather than as part of the storage layer itself — this separation of "candidate generation" from "ranking" mirrors the two-stage retrieve-then-rank pattern used broadly across recommendation systems, not just feeds.
 
-## Step 9: Common Pitfalls and Failure Modes
+Media handling is close to universal across these systems: original uploads go to durable object storage, a transcoding pipeline produces the variants actually served, and a CDN sits in front of all of it — post metadata stores hold only references, never bytes.
 
-### 9.1 — The "celebrity hot key" problem
+## Interview Q&A
 
-Symptom: a single post from a user with 10M followers causes 10M cache writes, dominating fanout worker capacity for minutes. Other users' posts queue up.
+**Q: Why not just fan out every post to every follower's cache, always, and skip the hybrid complexity?**
+Follower distributions are power-law — a handful of accounts with tens of millions of followers would generate write volumes that dwarf the rest of the write budget for a single post, as the worked cost comparison shows. The hybrid split bounds worst-case write amplification.
 
-Cause: pure fan-out-on-write without a celebrity tier. A single viral post is a thundering herd.
+**Q: How would you decide the threshold for "high-follower" accounts in the hybrid model?**
+Pick it empirically: find the follower count above which fan-out volume for that cohort starts to dominate total cost, and set the threshold there. It's a capacity decision to monitor, not a fixed constant.
 
-Fix: detect "celebrity" (follower count > K) and route their posts to fan-out-on-read. Cache only a "this celebrity posted" pointer; merge at read time. Twitter's BigBird is the canonical implementation.
+**Q: What happens to a user's feed if the cache is completely cold, e.g., after a cache cluster failover?**
+The feed service falls back to a slower path: pull recent posts per followee directly from the post store and merge — slower but correct, and it doubles as the cache-warming mechanism. The cache must always be a derived view, never authoritative.
 
-### 9.2 — Stale feeds after privacy changes
+**Q: How do you keep the author's own view of a just-published post fast, given that fan-out is asynchronous?**
+Serve it from a small, fast, author-scoped path rather than making the author wait for their own fan-out job — the author's read path doesn't have to be the same code path as followers'.
 
-Symptom: a user changes their post to "friends only" but friends who already had it in their feed cache can still see it for hours.
+**Q: How does ranking change the caching strategy?**
+It doesn't fundamentally change it — the cache still stores candidate IDs from fan-out; ranking is a scoring pass applied right before hydration. What changes is you fetch a slightly larger candidate window than the page size, to give the ranker room to reorder.
 
-Cause: privacy / block / unfollow changes don't propagate to inboxes.
+**Q: What's the biggest mistake people make when caching feed content?**
+Caching full post bodies instead of just IDs. It bloats memory 5–10x and turns every edit or delete into a fan-out-style invalidation problem, instead of a single row update the next hydration picks up automatically.
 
-Fix: emit **invalidation events** alongside the original fanout; on privacy change, delete the post from all inboxes where it's been materialized. Maintain a reverse index `post_id → [user_id]` for fast invalidation. Twitter's "tweet delete" propagates within seconds; this is the standard.
+## Glossary
 
-### 9.3 — Feed pagination / cursor bugs
-
-Symptom: users see the same post twice on infinite scroll, or skip posts entirely.
-
-Cause: pagination cursor (offset / timestamp) doesn't account for new posts arriving between page fetches; `LIMIT 20 OFFSET 40` produces inconsistent results when the underlying list is mutated.
-
-Fix: **cursor-based pagination** using `(timestamp, post_id)` tuples; tie-breaker ensures stable ordering even under concurrent inserts. Avoid offset pagination entirely.
-
-### 9.4 — Cold-start for new users
-
-Symptom: a new user signs up and sees an empty feed; never engages; churns.
-
-Fix: seed the feed with trending posts in their geography / language, popular posts from suggested follows, and onboarding content. Track "first-week feed engagement" as a health metric.
-
-### 9.5 — Echo chambers and "engagement-bait"
-
-Symptom: the ranking model optimizes for clicks but the feed becomes homogeneous / rage-bait.
-
-Cause: ML ranker rewards outrage; no diversity or integrity layer.
-
-Fix: hard constraints in the re-ranker: max N posts per author per session, max N posts per topic cluster, "see something different" injection, downvote penalties for misinformation. Treat integrity rules as part of the contract, not optional.
-
-### 9.6 — Timeline cache bloat
-
-Symptom: feed cache grows unbounded; costs spike; eviction latency rises.
-
-Cause: per-user feed cache grows up to whatever users post; LRU eviction doesn't help because every key looks "hot."
-
-Fix: hard cap per user (typ. 500–1,000 entries via `LTRIM`). For users with 100K+ followers, prefer a streaming materialization (queue-driven) over a cache.
-
-### 9.7 — Ranking model latency budget overrun
-
-Symptom: feed read latency p99 jumps from 200 ms to 1 s after a model upgrade; users complain "feed is slow."
-
-Cause: new model is 2× the size; nobody benchmarked p99 under load.
-
-Fix: latency budget enforcement in CI: every model PR must show p99 < 200 ms at target QPS on a representative load test. Have a "fast model" fallback that automatically engages when the heavy ranker is unhealthy.
-
-### 9.8 — Inbox vs. profile consistency
-
-Symptom: user A deletes a post; user B's inbox still shows it as "exists"; clicking through 404s.
-
-Cause: delete is async; inbox entries don't know about the post's lifecycle.
-
-Fix: **tombstone** the post in the post service; on read, hydrate checks tombstones and filters out. For actively deleted content, write a "hide from feed" entry to the inbox.
-
-### 9.9 — Time-zone / locale ordering
-
-Symptom: a user sees "yesterday's" post as "today's" or vice versa.
-
-Cause: server timestamps in UTC, client displays in local time; or server returns timestamps without timezone info.
-
-Fix: ISO-8601 with explicit offset; render in user's locale on the client; for ordering, use UTC consistently on the server.
-
----
-
-## Step 10: Interview Q&A
-
-### Q1. "How do you decide between fan-out-on-write and fan-out-on-read?"
-
-**Answer sketch:**
-Three signals:
-1. **Read:Write ratio.** If reads >> writes (most feeds, most of the time), fan-out-on-write pays off because it amortizes work over many reads.
-2. **Follower distribution.** If follower counts are long-tailed (1% have 50% of the audience), fan-out-on-write has a celebrity problem; fan-out-on-read is safer.
-3. **Personalization needs.** If you want ranked / personalized feeds, fan-out-on-write gives you pre-computed candidates; fan-out-on-read forces you to compute them every time.
-
-In practice almost every large system uses **hybrid**: push for normal users, pull for celebrities, with a single ranked-blend service in front of both.
-
-### Q2. "How does ranking fit into this architecture?"
-
-**Answer sketch:**
-Ranking sits on the read path between candidate generation and hydration. The fanout service produces ~500 candidate post IDs per request; the ranker scores them with a DNN; the top 20 are returned. Ranking is what makes a feed feel personalized — without it, both fan-out strategies produce the same chronological dump.
-
-### Q3. "How do you handle a user who follows 50,000 people?"
-
-**Answer sketch:**
-Two angles. First, the **product**: most feeds cap follows (Twitter at one point capped at 5,000; LinkedIn ~3,000). Second, the **architecture**: even at 5,000 follows, the feed cache is bounded to 500–1,000 entries (LTRIM), so write amplification is bounded. The bigger problem isn't follows — it's **high fan-in** (a single followed celebrity). That's solved by the celebrity tier.
-
-### Q4. "How do you A/B test ranking models?"
-
-**Answer sketch:**
-Bucket users by `hash(user_id, experiment_id)`. The candidate-generation service tags each response with the bucket; the ranker is configured to use model variant X for buckets A and model Y for buckets B. Metrics: time-spent, click-through, retention, downvote rate, ad revenue (if applicable). Pre-register sample size and stop conditions. Watch out for **novelty effects** — a new model often wins for 1–2 weeks then converges. Run experiments for at least 4 weeks before calling a winner.
-
-### Q5. "Walk me through feed read latency p99 from a click to pixels on screen."
-
-**Answer sketch:**
-At 10M DAU baseline:
-- DNS + TLS + connect: 30–80 ms
-- Request to web tier: 1–5 ms
-- Candidate generation (cache + graph): 5–10 ms
-- Light filter (block, dedup, seen): 5 ms
-- Heavy ranker: 20–50 ms
-- Hydration (post + user objects): 10–20 ms
-- Response serialization: 5 ms
-- Total server-side: 50–120 ms
-- Network transit to client: 20–80 ms
-- Client render + image fetch (CDN): 200–500 ms
-
-So p99 around 800 ms. The dominant cost is image / video fetch, which is why CDNs and progressive rendering are critical. Ranking is a small slice.
-
-### Q6. "What if we 10× the DAU?"
-
-**Answer sketch:**
-Same architecture; bigger everything:
-- 10× the cache size → 2.5 TB feed cache resident → need sharded Redis.
-- 10× the fanout workers → 250 pods, partitioned by `hash(author_id)`.
-- 10× the ranker traffic → dedicated GPU pool, or model distillation to CPU.
-- 10× the post media → S3 + CDN; aggressive transcoding and image variants.
-- Hot keys become more common → bigger celebrity tier (follower > 100K goes to pull).
-
-Architecturally the design doesn't change. Operationally it's a different problem.
-
-### Q7. "What if we go global — multiple regions?"
-
-**Answer sketch:**
-Three patterns:
-1. **Read-local, write-global.** Each region has its own feed cache; writes propagate globally. Reads are local — low latency. Cost: brief inconsistency windows (typ. < 1 s) where a post in region A is not yet visible in region B.
-2. **Per-region post IDs.** Posts get a region prefix; feed entries are scoped. Avoids cross-region reads for the user's "primary" feed. Cost: cross-region interactions (user in EU follows user in US) need to merge two feeds.
-3. **Active-active with last-writer-wins on the post.** Use CRDTs or vector clocks for the social graph to avoid split-brain.
-
-Most production systems use (1) with async fanout replication (Kafka MirrorMaker) and accept the small consistency window.
-
-### Q8. "How do you stop a misbehaving user from spamming their followers' feeds?"
-
-**Answer sketch:**
-Three layers:
-1. **Rate limit at the publish API** (e.g., 100 posts / hour / user; 30 / 10 minutes for new accounts).
-2. **Spam / abuse classification** (ML model on post content + behavior). Flagged posts don't enter the fanout pipeline.
-3. **Recipient-side suppression.** If a recipient has marked this author as muted / blocked, they're filtered out before fanout — saving work and matching user expectations.
-
-The right answer is **layered** — none of the three alone is sufficient. Rate limiting alone allows low-quality high-volume spam; spam models alone allow novel attacks; recipient suppression alone wastes fanout work.
-
----
-
-## Step 11: Glossary
-
-| Term | Definition | Common misconception |
+| Term | Common misconception | Precise definition |
 |---|---|---|
-| **Fan-out on Write** | Materializing a per-recipient inbox at write time. | "Always faster to read." It's faster to read but the write cost scales with follower count — celebrity posts become a hot key. |
-| **Fan-out on Read** | Computing the recipient's inbox at read time by querying the social graph. | "Always cheaper." It's cheaper at write but pushes cost to the read path; ranking systems need this flexibility. |
-| **Candidate Generation** | Producing a small set of relevant items for a user before ranking. | "Just give me the latest posts." Without candidate generation, the ranker sees the entire corpus — infeasible at scale. |
-| **Ranking** | Scoring candidates by predicted utility (click, time-spent, relevance). | "Pure ML problem." In practice, ranking is a pipeline: model + re-rank rules + diversity constraints. |
-| **EdgeRank** | Facebook's 2011-era ranking algorithm based on affinity, weight, and time decay. | "Still used." Deprecated since 2011 in favor of ML ranking; the name is historical. |
-| **Hot Key** | A cache key that receives disproportionately many requests, causing a single shard to overload. | "Solved by sharding." Sharding distributes writes but a single key with millions of writes/sec still overloads its shard. |
-| **Materialized View** | A pre-computed data structure (the feed cache) derived from raw data (posts + graph). | "Always consistent." Materialized views are stale by definition; reconcile via async invalidation. |
-| **Cursor-based Pagination** | Returning the next page using a stable cursor (timestamp + ID) rather than OFFSET. | "Same as OFFSET." OFFSET breaks under concurrent inserts; cursors don't. |
-| **Cold Start** | The problem of serving a new user with no engagement history. | "Solved by onboarding." Onboarding helps but true cold start requires exploration / bandit policies. |
-| **Diversity Re-ranker** | A post-ranking stage that enforces variety (max N posts per author, topic, etc.). | "Anti-engagement." It trades some engagement for trust and long-term retention. |
-| **TAO** | Facebook's distributed data store for the social graph and feed, optimized for billions of QPS. | "Publicly available." It isn't; it's bespoke Facebook infrastructure. |
-| **Wide Row** | A storage pattern (Cassandra-style) where one partition contains many columns, ideal for per-user feed timelines. | "Same as a SQL row." Wide rows can have millions of columns and span multiple physical pages. |
+| Fan-out-on-write | The post is copied to every follower's storage | A post's ID (and light metadata) is pushed into each follower's precomputed feed list at publish time, ahead of any read |
+| Fan-out-on-read | Reads are inherently slow | Feed assembly is deferred until read time, merging content from followees on demand instead of precomputing it |
+| Hydration | Just means "loading data" | Turning a list of post IDs into full post content by batch-fetching from the post store and media references |
+| Feed cache | A cache of rendered feed pages | A per-user ordered list of post IDs (plus scores), not rendered HTML or full post bodies |
+| Candidate generation | Same thing as ranking | The retrieval step assembling the pool of eligible posts a ranker will later score — happens before ranking, not as part of it |
+| Eventual consistency | The data might be permanently wrong | A follower's feed reflects a new post within a bounded, typically short, propagation window — not immediately, but reliably |
+| Cursor-based pagination | An opaque version of page numbers | Pagination keyed on the last-seen item's ordering value, immune to insertions/deletions shifting offsets mid-scroll |
+| Write amplification | A generic term for "writes are slow" | The multiplicative growth in write operations caused by fanning one logical write out to many destinations (one post becoming N cache writes) |
+| Tombstone | Requires actively deleting every reference everywhere | A marker indicating a post is deleted, checked lazily at hydration time so stale cache entries are silently dropped without a cleanup job |
+| Celebrity problem | Only about famous individual users | Any account whose follower count is large enough that naive fan-out-on-write for it alone threatens system write capacity |
+
+## Further Reading
+
+- [Twitter's engineering blog: "Timelines at scale"](https://blog.twitter.com/engineering/en_us/topics/infrastructure) — background on the push/pull hybrid model for celebrity accounts in a large-scale timeline system.
+- [Meta Engineering blog](https://engineering.fb.com/) — periodic posts on news feed ranking infrastructure and the separation of candidate generation from ranking at large scale.
+- [Instagram Engineering: "Designing Instagram's next generation feed"](https://instagram-engineering.com/) — public discussion of feed candidate generation and ranking layering.
+- Kleppmann, *Designing Data-Intensive Applications* — chapters on replication and caching provide the general theory behind the eventual-consistency trade-offs used throughout this lesson.
+- [Redis documentation on Sorted Sets](https://redis.io/docs/latest/develop/data-types/sorted-sets/) — the canonical data structure for implementing the per-user feed cache described in the deep dive.
+- [AWS Architecture Blog: caching strategies](https://aws.amazon.com/builders-library/) — general reference on cache-aside patterns and invalidation trade-offs applicable to the ID-only caching model recommended here.

@@ -1,26 +1,28 @@
-# System Design Interview — Course Notes
+# System Design Interview — Lesson Notes
 
-Markdown notes for a *System Design Interview* course (chapters 02–30).
+Original, self-contained lessons on the classic system design interview topics
+(chapters 02–30 of this folder). The topic list follows the canon popularized by
+Alex Xu's *System Design Interview* books — which we recommend buying and
+reading — but every lesson here is an **independent, original treatment**
+written for this course: no text, examples, or figures from any book are
+reproduced.
 
-## About this course
+## What each lesson contains
 
-The original chapter files were plain markdown notes — useful but shallow. The
-notes deepen every chapter to **interview-grade** depth by appending five
-enrichment sections to each one:
+1. **The Problem** — what you're asked to build and why it's hard.
+2. **Requirements and Scope** — functional/nonfunctional requirements and the
+   scoping questions worth asking.
+3. **Back-of-the-Envelope** — worked estimation math, step by step.
+4. **High-Level Architecture** — Mermaid diagrams (rendered natively by GitHub
+   and by the course site) plus component narrative.
+5. **Deep Dives** — the hard parts: algorithms, data models, failure sequences.
+6. **Trade-offs** — comparison tables of real alternatives.
+7. **Failure Modes and Pitfalls** — what breaks in production and in interviews.
+8. **Real-World Systems** — what well-known companies publicly do.
+9. **Interview Q&A** — senior-interviewer follow-ups with answer sketches.
+10. **Glossary** — terms with misconception vs. precise definition.
+11. **Further Reading** — real papers, engineering blogs, and docs.
 
-1. **Back-of-the-Envelope Math** — concrete numbers using powers of 2, with the
-   arithmetic shown step by step.
-2. **ASCII Architecture Diagrams** — sequence diagrams, system block diagrams,
-   and data-flow diagrams rendered in fenced code blocks.
-3. **Trade-off Tables** — 3+ options compared across latency, complexity, cost,
-   consistency, and operational burden.
-4. **Real-World Case Studies** — what Twitter, Discord, Stripe, Dropbox, Uber,
-   Cloudflare, LinkedIn, Netflix, Google, Amazon, etc. actually did, and why.
-5. **Common Pitfalls & Failure Modes** — the anti-patterns that cause outages
-   in production and tank interviews.
-6. **Interview Q&A** — sharp follow-up questions a senior interviewer actually
-   asks, with crisp answer sketches.
-7. **Glossary** — 8+ technical terms with common misconceptions vs. precise
-   definitions.
-
-Target length per chapter: **600–1200 lines**.
+These lessons also power the corresponding design-problem lessons on the
+[course site](https://course-system-design.riteshrana.engineer/) (Phases 00,
+06, 15–20).

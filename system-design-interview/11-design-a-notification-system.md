@@ -1,672 +1,313 @@
-# Design a Notification System
+# Design A Notification System
 
-A notification system is the connective tissue of a modern product: order confirmations, security alerts, marketing blasts, social interactions. The hard parts are not "send one message" — they are reliability at scale (millions of messages), integrating heterogeneous third-party channels you don't control, and doing it all without spamming users or losing critical alerts.
+## The Problem
 
----
+You're asked to build the system behind every "you have a new message," "your order shipped," and "someone liked your post" moment a product sends. On the surface this sounds like a glorified message queue: take an event, format some text, push it to a device. In practice it's deceptively hard, because it sits at the intersection of unreliable third-party networks, per-user preference logic, rate limits you don't control, and a business that keeps bolting on new notification types long after your v1 design is frozen.
 
-## Step 1 — Understand the Problem & Establish Scope
+The difficulty isn't the happy path — sending one push notification to one device is a few lines against a vendor SDK. The difficulty is doing it at scale, reliably, for millions of users, across four or five channels that each have their own quirks, retry semantics, and failure modes, while making sure one misbehaving downstream service (a flaky email provider) can't back up the whole pipeline and delay a time-sensitive password-reset SMS. You also have to solve problems that have nothing to do with "sending a message": don't wake someone up at 3 a.m. because they forgot to mute a channel, don't send the same "your flight is delayed" alert four times because a retry fired twice, and don't let a batch-job bug blast four million promotional emails in a minute and get your sending domain blacklisted.
 
-### Clarifying questions
+There's also a structural tension every notification system must resolve: some notifications are best-effort and cheap to lose (a "new follower" nudge), while others are effectively transactional (a one-time passcode, a fraud alert) and must be delivered with high confidence and low latency. Treating both classes identically either over-provisions for the rare case or under-serves the critical one by batching it with bulk traffic. A good design makes that distinction explicit rather than discovering it in an incident postmortem.
 
-- Which **channels**? Mobile push, SMS, email — at minimum. Possibly in-app, web push, chat (Slack/WhatsApp).
-- Is it **real-time / soft real-time**? Deliver promptly but a few seconds of delay is acceptable.
-- What **platforms** for push? iOS, Android, web.
-- What **triggers** a notification? Client app events, server-side events, scheduled jobs.
-- Can users **opt out**? Yes — opt-out must be respected per channel.
-- **Volume**? E.g., 10M push + 1M SMS + 5M emails per day.
-- Do we need **ordering, dedup, and at-least-once delivery** guarantees? Generally yes.
+## Requirements and Scope
 
 ### Functional requirements
 
-1. Support **push notifications, SMS, and email**.
-2. Notifications can be triggered by **client apps or server-side services**.
-3. Soft real-time delivery (deliver ASAP, small delay acceptable).
-4. Respect user **opt-out / preferences** per channel.
-5. Support **templates** for consistent, parameterized messages.
+- Accept notification requests from internal services (order service, chat service, marketing service, fraud service) through a single ingestion API.
+- Support at least four delivery channels: mobile push (iOS via APNs, Android via FCM), SMS, email, and in-app/inbox notifications.
+- Respect per-user preferences: users can mute categories (marketing, social, transactional-non-critical), pick quiet hours, and opt out of a channel entirely without opting out of the whole system.
+- Support templates with variable substitution and localization, so "Your order {{order_id}} shipped" renders correctly in 12+ languages without a code deploy per language.
+- Deduplicate near-identical notifications fired in a short window (e.g., two "payment failed" events within 30 seconds should not become two pushes).
+- Provide delivery status (sent, delivered, failed, opened where the channel supports it) back to the originating service and to an analytics pipeline.
 
-### Non-functional requirements
+### Nonfunctional requirements
 
-- **Reliability** — do not lose notifications, especially critical ones (at-least-once delivery).
-- **Scalability** — handle millions to billions of messages/day; add channels easily.
-- **High availability** — the system stays up; provider failures are isolated.
-- **Low latency** for time-sensitive alerts.
-- **Extensibility** — adding a new channel shouldn't require rearchitecting.
+Concrete targets, invented for this lesson so we have numbers to design against:
 
-### Back-of-envelope estimation
+- **Scale**: 80 million monthly active users, generating an average of 25 notification-worthy events per user per day, with a peak multiplier of 6x average during flash-sale or incident events.
+- **Latency**: transactional notifications (OTP, fraud alerts, payment failures) must leave our system within 2 seconds at p99; bulk/marketing notifications can tolerate minutes-to-an-hour delivery windows.
+- **Availability**: 99.95% for the ingestion API; the fanout/delivery path should degrade gracefully (queue and retry) rather than reject, during downstream provider outages.
+- **Durability**: once an internal service gets a 200 from the ingestion API, the notification must not be silently lost — it should either be delivered or land in a dead-letter queue with enough context to reprocess.
+- **Ordering**: per-user ordering is not required, but "flight delayed" must never arrive after "flight boarding" for the same user for the same trip when both are queued close together — ordering matters per topic/entity, not globally.
 
-Assume daily volumes:
+### Scoping questions worth asking in an interview
 
-| Channel | Volume/day | Avg/sec | Notes |
-|---|---|---|---|
-| Push | 10,000,000 | ~115 | Spiky around marketing pushes |
-| SMS | 1,000,000 | ~12 | Expensive per message |
-| Email | 5,000,000 | ~58 | Cheapest, highest fanout |
+- Are we building the platform other teams call into, or also producing notification content? (Almost always: platform only.)
+- Do we need exactly-once delivery, or is at-least-once with client-side dedup acceptable? (Usually the latter — true exactly-once across an SMS carrier isn't something you control.)
+- Is there a compliance requirement (GDPR, CAN-SPAM, TCPA) constraining retry behavior, especially around consent records?
+- What's the SLA gap between "critical" and "bulk" traffic, and who decides which bucket a notification type falls into?
+- Do we own the preference store, or does it live in an existing account-settings service we must call?
 
-Peak traffic can be 10–100× average during campaigns, so the system must **absorb bursts** — a strong argument for message queues and async workers.
+## Back-of-the-Envelope
 
----
+**Worked example: baseline QPS.**
 
-## Step 2 — Propose High-Level Design & Get Buy-In
+- 80,000,000 MAU × 25 events/user/day = 2,000,000,000 events/day.
+- Average QPS = 2,000,000,000 / 86,400 ≈ 23,150 events/sec.
+- Peak QPS at 6x = 23,150 × 6 ≈ 138,900 events/sec.
 
-### Third-party channels & how delivery actually works
+That peak number is what sizes your ingestion tier and your queue partitions — not the average. A system that's fine at 23K/sec and falls over at 139K/sec is a system that falls over during the one event (a big sale, an outage notice) that actually matters.
 
-Notifications mostly hand off to providers we don't own. Understanding the handoff is core to the design.
+**Worked example: fanout multiplier.**
 
-- **iOS push — APNs (Apple Push Notification service).** The app registers with APNs and obtains a **device token**. We send a payload + token to APNs; APNs delivers to the device.
-- **Android push — FCM (Firebase Cloud Messaging).** Analogous flow with an FCM **registration token**.
-- **SMS — providers like Twilio, Nexmo/Vonage.** We call their API with phone number + text.
-- **Email — providers like SendGrid, Amazon SES, Mailgun.** We call their API with recipient, subject, body; they handle deliverability, DKIM/SPF, etc.
+Each logical event can turn into more than one physical send, because a user may have push + email + in-app all enabled for the same category, and some events (a security alert) are explicitly configured to hit every channel a user has.
 
-Key consequence: **device tokens, phone numbers, and email addresses are the "contact info"** we must gather and store, keyed by user.
+- Assume an average fanout factor of 1.6 sends per event (some events are single-channel, some are triple-channel).
+- Peak sends/sec = 138,900 × 1.6 ≈ 222,240 sends/sec across all channels combined.
+- Split roughly by channel share we might see in a consumer app: push 55%, in-app 25%, email 15%, SMS 5%.
+  - Push: ≈ 122,232/sec
+  - In-app: ≈ 55,560/sec
+  - Email: ≈ 33,336/sec
+  - SMS: ≈ 11,112/sec
 
-### Contact info gathering flow
+SMS is the smallest slice by volume but usually the most expensive per message and the most rate-limited by carriers, so it needs its own conservative concurrency cap regardless of how small its percentage looks.
 
-The system can only notify a user it can reach. Contact info is collected as users install apps and sign up:
+**Worked example: storage for delivery records.**
 
-1. User installs the mobile app / signs up.
-2. The app requests a push token from APNs/FCM and sends `(userId, deviceToken, platform)` to our API servers.
-3. Our servers store device tokens, phone numbers, and emails in a database keyed by user.
-4. A user can have **multiple devices** → one-to-many user-to-token relationship.
+Assume a delivery-log row per send, kept 90 days, at ~300 bytes serialized (user id, notification id, channel, template id, status, timestamps, provider message id).
 
-### Naive design and why it fails
+- Total sends/day (using average volume, since storage cares about total volume, not instantaneous rate) = 2,000,000,000 events/day × 1.6 fanout ≈ 3.2B sends/day.
+- Bytes/day = 3.2B × 300 bytes ≈ 960 GB/day.
+- Over 90 days: 960 GB × 90 ≈ 86.4 TB.
 
-A first cut: a single notification server that gathers contact info, calls APNs/FCM/SMS/email directly, and returns.
+That number tells you a single relational instance is the wrong home for delivery logs — you want a columnar or wide-column store, and you should downsample raw rows into hourly aggregates after 7-14 days rather than keeping 90 days of raw data.
 
-**Problems:**
+**Worked example: queue partitioning.** For a partitioned log (Kafka-style) targeting ~5,000 messages/sec per partition, the push queue at peak (122,232/sec) needs ≈ 25 partitions minimum — round up to 40 for skew headroom. The SMS queue's math (11,112/sec ÷ 5,000 ≈ 3 partitions) is almost irrelevant, though, because SMS vendors typically cap you well below 5,000/sec per account — a reminder that estimation math is necessary but not sufficient; provider limits often dominate.
 
-- **Single point of failure** — one server down means no notifications.
-- **Hard to scale** — everything (DB access, template rendering, provider calls) in one process.
-- **Performance bottleneck** — provider calls are slow/blocking; one slow provider stalls everything.
+## High-Level Architecture
 
-### Improved high-level architecture
+One sentence before the diagram: producers call a single ingestion API, which validates and persists the request, then hands off to a fanout pipeline that resolves preferences and routes per-channel work to dedicated worker pools talking to external providers.
 
-Break it into stages connected by **message queues** so each stage scales independently and bursts are absorbed.
+```mermaid
+flowchart LR
+    P["Producer services\n(orders, chat, fraud)"] --> API["Ingestion API"]
+    API --> VAL["Validator + auth"]
+    VAL --> STORE["Notification store\n(request + status)"]
+    VAL --> PREF["Preference & opt-out service"]
+    PREF --> ROUTER["Fanout router"]
+    ROUTER --> QP["Push queue"]
+    ROUTER --> QE["Email queue"]
+    ROUTER --> QS["SMS queue"]
+    ROUTER --> QI["In-app queue"]
+    QP --> WP["Push workers"]
+    QE --> WE["Email workers"]
+    QS --> WS["SMS workers"]
+    QI --> WI["In-app workers"]
+    WP --> APNSFCM["APNs / FCM"]
+    WE --> ESP["Email provider"]
+    WS --> SMSV["SMS vendor"]
+    WI --> INBOX["Inbox / websocket service"]
+    WP --> RECEIPTS["Delivery receipt collector"]
+    WE --> RECEIPTS
+    WS --> RECEIPTS
+    RECEIPTS --> ANALYTICS["Analytics + status API"]
+```
+
+Walking the data flow: a producer calls the ingestion API with a notification type, target user id, and template variables — never raw rendered text, so localization and compliance stay centralized. The API validates the payload, checks auth/rate limits, and durably records the request before returning success; this is the durability line in the sand — once written to the store, a downstream crash shouldn't lose the notification. The fanout router looks up the user's preferences and quiet-hours settings, decides which channels apply, applies dedup logic, and drops one message per applicable channel onto that channel's queue. Independent worker pools per channel pull from their queue, render the template, call the external provider, and write a delivery attempt record. A separate receipt collector ingests asynchronous provider callbacks (confirmations, bounces, opens) and updates status for producers and dashboards to query.
+
+The two design decisions that matter most here: (1) per-channel queues, not one shared queue, so a slow or down SMS vendor cannot back-pressure push notifications; and (2) a durable write *before* fanout, so "the API accepted it" and "it will eventually be attempted" are the same guarantee.
+
+## Deep Dives
+
+### Channels: push, SMS, email, and in-app
+
+Each channel has a genuinely different failure and identity model, and treating them uniformly is the most common design mistake.
+
+- **Mobile push (APNs/FCM)**: you send to a device token, not a user — one account can have zero to several tokens (old phone, new phone, tablet). Tokens expire and rotate silently; act on provider "token is invalid" responses by deleting the stale token, or you'll keep sending into the void and skew delivery-rate metrics.
+- **SMS**: billed per message, subject to carrier filtering, and usually the tightest bottleneck in the system — design around single-digit-thousands of messages/sec per account unless you've negotiated higher throughput.
+- **Email**: most content flexibility (rich HTML, attachments) but the slowest feedback loop — bounces and spam complaints arrive minutes to hours later, and enough of them flags your sending domain's reputation, silently degrading delivery for everyone, not just the complainer.
+- **In-app/inbox**: the one channel you fully control, with no external rate limit — you can afford richer, resumable delivery (unread badge, persisted row). Teams under-invest here because it feels "less important," but it's often the highest-engagement channel since it's seen whenever the user opens the app.
+
+### Provider abstraction and vendor failover
+
+Never call a vendor SDK directly from your worker code. Define a small internal interface — `send(channel, recipient, renderedPayload) -> ProviderResult` — with a provider adapter behind it per vendor. This lets you split traffic across two SMS vendors for cost or reliability, and fail over without touching worker logic when a vendor has a regional outage (which happens to every SMS/email vendor eventually).
+
+```mermaid
+flowchart TD
+    W["Channel worker"] --> IFACE["Provider interface"]
+    IFACE --> A["Vendor A adapter"]
+    IFACE --> B["Vendor B adapter"]
+    A --> HEALTH{"Vendor A healthy?"}
+    HEALTH -->|"yes"| SENDA["Send via A"]
+    HEALTH -->|"no"| SENDB["Send via B"]
+```
+
+Failover should be driven by a rolling error-rate circuit breaker per vendor (e.g., open the breaker if error rate exceeds 20% over a 60-second window), not a manual flag someone forgets to flip back. Keep per-vendor cost and rate-limit config outside code, since these change more often than the code does.
+
+### Ingestion API and validation
+
+The ingestion API is the contract every internal team codes against, so schema discipline matters more than raw throughput. Validate: required fields present, template id exists and its variables match what's supplied, target user id resolves to a real account, and the caller is authorized to send this notification type (a marketing service shouldn't be able to fire a "security alert" template).
 
 ```
-[Services / Clients / Cron]
-          │  (trigger event)
-          ▼
-   [Notification Servers]  ── auth, validate, rate-limit, render template,
-          │                    fetch contact info & preferences
-          ▼
-   [Message Queues]  (one logical queue per channel: push / SMS / email)
-          │
-          ├──► [Push Workers]  ──► APNs / FCM ──► devices
-          ├──► [SMS Workers]   ──► Twilio/Nexmo ──► phones
-          └──► [Email Workers] ──► SendGrid/SES ──► inboxes
-```
-
-Supporting stores/services:
-
-- **Notification servers** — the entry point. Provide APIs to send notifications; validate input, authenticate callers, apply rate limits, look up user contact info and preferences, render templates, and enqueue work.
-- **Cache** — hot user contact info, device tokens, and settings.
-- **Databases** — user data, contact info, notification templates, and settings.
-- **Message queues** — decouple producers from channel workers; **one queue per channel** so a slow/failing provider in one channel doesn't block others.
-- **Workers** — pull from queues and call the corresponding third-party provider.
-
-### API design (sample)
-
-`POST /v1/notifications`
-
-```json
+POST /v1/notifications
 {
-  "userIds": ["u_123", "u_456"],
-  "channel": "PUSH",            // PUSH | SMS | EMAIL (or "ALL")
-  "templateId": "order_shipped",
-  "params": { "orderId": "A-998", "eta": "Jun 28" },
-  "priority": "HIGH",          // HIGH (transactional) | LOW (marketing)
-  "idempotencyKey": "evt_8f2c..."  // for dedup
+  "notification_type": "order.shipped",
+  "user_id": "u_88213",
+  "template_id": "order_shipped_v3",
+  "variables": { "order_id": "A19234", "eta_days": 2 },
+  "priority": "standard",   // "critical" | "standard" | "bulk"
+  "dedup_key": "order.shipped:A19234"
 }
 ```
 
-The **idempotency key** is crucial for at-least-once pipelines (see dedup below).
+`priority` and `dedup_key` are worth calling out specifically: priority routes the request onto a fast lane (skip batching, smaller queue, dedicated worker pool) versus a bulk lane, and the caller-supplied `dedup_key` is what makes downstream deduplication reliable — inferring dedup from message content is fragile, but a caller-defined key that means "this exact real-world event" is not.
 
----
+### Fanout pipeline: per-channel queues and worker pools
 
-## Step 3 — Design Deep Dive
+The fanout router's job is narrow: resolve which channels apply for this user and notification type, then produce one queue message per channel. Isolating queues per channel is the highest-leverage decision in the whole design, because channel failure domains are genuinely independent — an SMS vendor outage has zero business affecting push latency.
 
-### Reliability: not losing notifications
+Within a channel, use bounded worker pools with backpressure, not unbounded concurrency: if the push provider slows down, workers should stall on the call, the queue should grow, and an alert should fire — not spin up unlimited threads until the process runs out of memory.
 
-The central guarantee is usually **at-least-once delivery**.
+**Worked example: sizing the push worker pool.** If APNs/FCM round-trip latency is ~40ms per call and you need to sustain 122,232 sends/sec at peak:
 
-- **Persist before acknowledging.** When a notification request arrives, write it to a durable store / durable queue *before* returning success. If a worker crashes mid-send, the message is still in the queue and is retried.
-- **Notification log.** Keep a record of every notification (id, user, channel, status, timestamps) for auditing, debugging, and to power retries and dedup.
-- **Trade-off:** at-least-once means occasional **duplicates** — which we mitigate with dedup rather than risk losing critical alerts (exactly-once across third parties is effectively impossible).
+- Little's Law: concurrency needed = throughput × latency = 122,232/sec × 0.04s ≈ 4,889 concurrent in-flight calls.
+- At, say, 200 in-flight calls per worker process (bounded by connection pool and memory), that's 4,889 / 200 ≈ 25 worker processes at peak, before adding headroom for retries and GC pauses — round up to 35-40 for safety margin.
 
-### Retry handling
+### User preferences and opt-outs
 
-Provider calls fail transiently (timeouts, 5xx, rate limits).
+Preferences need three levels, and conflating them is where most teams get complaints: (1) global opt-out (all marketing disabled), (2) category opt-out (muted "social" but still wants "security"), (3) channel opt-out (wants email but not SMS for a category). Store this as a set of rows per user rather than one wide row, so adding a category doesn't require a schema migration:
 
-- On failure, the worker **retries with exponential backoff and jitter**.
-- After N failed attempts, move the message to a **dead-letter queue (DLQ)** for inspection/alerting rather than retrying forever.
-- Distinguish **retryable** errors (timeouts, 429, 503) from **permanent** ones (invalid token, unsubscribed) — don't retry permanent failures.
-- On "invalid/expired token" responses from APNs/FCM, **prune the dead token** so future sends skip it.
-
-### Deduplication
-
-Because the pipeline is at-least-once and events can be emitted more than once upstream, the same logical notification may appear multiple times.
-
-- Use an **idempotency key / event ID** per logical notification.
-- Before sending, check a **dedup store** (e.g., Redis with TTL): if the key was already processed, drop the duplicate.
-- This guards against double-sends from retries, queue redelivery, and duplicate upstream events.
-
-### Rate limiting
-
-Two distinct concerns:
-
-1. **Provider-side limits** — APNs/SMS/email providers throttle us. Workers must respect provider quotas (token bucket per provider) to avoid being blocked.
-2. **User-facing limits** — don't spam a user. Cap notifications per user per channel per time window (e.g., max N marketing pushes/day). Critical/transactional messages can bypass marketing caps.
-
-This keeps users happy (fewer opt-outs) and keeps us in good standing with providers.
-
-### Notification templates
-
-Most messages share structure. A **template** is a pre-formatted, parameterized message body.
-
-- Benefits: **consistency**, less duplication, faster authoring, easy localization, and centralized A/B testing.
-- A template stores the channel-specific layout (push title/body, email subject/HTML, SMS text) with placeholders filled from request `params`.
-- Templates are versioned so changes don't break in-flight sends.
-
-### Notification settings / preferences
-
-Before sending, check the user's preferences:
-
-- Per-channel opt-in/opt-out (`push_enabled`, `sms_enabled`, `email_enabled`).
-- Category-level controls (marketing vs transactional vs security).
-- Quiet hours / time-zone-aware delivery windows.
-
-A row might look like: `(userId, channel, optIn, category, quietHours)`. The notification server filters recipients against these settings **before** enqueuing, so we never send to users who opted out.
-
-### Security
-
-- **Authenticate API callers** — only verified internal services / signed clients (e.g., `appKey`/`appSecret` or mTLS) can trigger notifications, to prevent abuse and spam.
-- Validate and authorize that a caller may notify the requested users.
-- Protect device tokens and PII (phone/email) at rest and in transit.
-
-### Events tracking & analytics
-
-Notification effectiveness is a product metric. Instrument the funnel:
-
-- **Sent → Delivered → Opened → Clicked → Converted**, plus **Bounced / Failed / Unsubscribed**.
-- Providers send delivery/bounce/open webhooks (especially email); ingest these into an analytics pipeline.
-- Use this data to tune send times, prune bad addresses, measure campaign ROI, and detect deliverability problems early.
-
-### Monitoring
-
-- Queue depth (a growing backlog signals workers can't keep up).
-- Per-provider error rates and latency.
-- DLQ size and age.
-- Delivery success rate per channel.
-
----
-
-## Step 4 — Wrap Up
-
-### Final architecture recap
-
-1. Triggers (services, clients, cron) call **notification servers**.
-2. Servers authenticate, validate, apply **rate limits** and **dedup**, check **user preferences**, render **templates**, fetch **contact info** (cache + DB), and enqueue per-channel messages.
-3. **Per-channel message queues** absorb bursts and decouple stages.
-4. **Channel workers** pull messages and call **APNs / FCM / SMS / email** providers, with **retries**, backoff, and a **DLQ**.
-5. A **notification log** and **analytics pipeline** track every message end to end.
-
-### Why this design holds up
-
-- **Reliability:** durable queues + at-least-once + retries + DLQ ⇒ no lost critical notifications.
-- **Scalability:** independent horizontal scaling of servers and per-channel workers; queues absorb spikes.
-- **Availability:** per-channel isolation means one failing provider doesn't take down the others.
-- **User experience:** preferences, rate limiting, and dedup prevent spam and respect opt-outs.
-- **Extensibility:** adding a channel = new queue + new worker + new template type; the core flow is unchanged.
-
-### Additional talking points
-
-- **Priority queues** — separate high-priority (transactional/security) from low-priority (marketing) so a marketing blast never delays a 2FA code.
-- **Scheduled / batched sends** — for campaigns and time-zone-aware delivery.
-- **Fan-out for large campaigns** — pre-expand recipient lists in batches to avoid one giant request.
-- **Idempotency end to end** — keys threaded from trigger through workers to providers.
-- **Token lifecycle** — continuously prune invalid device tokens reported by APNs/FCM to keep delivery rates high.
-
----
-
-## Step 5 — Back-of-the-Envelope Math
-
-### Volumes and rates (chapter baseline, then 10×)
-
-```
-Baseline (chapter):
-  Push:  10M / day  →  ~10^7 / 86,400 ≈ 116 / s    (avg)
-  SMS:    1M / day  →  ~1.0×10^6 / 86,400 ≈  12 / s
-  Email:  5M / day  →  ~5.0×10^6 / 86,400 ≈  58 / s
-
-Peak (10× average during campaigns):
-  Push:  ~1,160 / s
-  SMS:    ~120 / s
-  Email:  ~580 / s
+```sql
+CREATE TABLE user_notification_prefs (
+  user_id      BIGINT NOT NULL,
+  category     TEXT NOT NULL,       -- 'security', 'social', 'marketing'
+  channel      TEXT NOT NULL,       -- 'push', 'sms', 'email', 'in_app'
+  enabled      BOOLEAN NOT NULL DEFAULT TRUE,
+  quiet_hours  TEXT,                -- e.g. '22:00-07:00' in user local tz
+  updated_at   TIMESTAMPTZ NOT NULL,
+  PRIMARY KEY (user_id, category, channel)
+);
 ```
 
-10× growth brings push to 1.2K/s, which is still tiny compared to industry leaders but exercises the burst behavior.
+Transactional categories (security, fraud, OTP) should be architecturally exempt from the opt-out table entirely rather than defaulted to "enabled" — a flipped default can otherwise silently suppress a password-reset code, which is a support fire and, in some jurisdictions, a compliance problem.
 
-### Industry scale (Slack, Discord, WhatsApp) — for orientation only
+### Rate limiting and dedup
 
-```
-Slack (SREcon 2023 disclosure):
-  ~1.5B push notifications / week   ≈ 2.4×10^3 / s avg,  peak ~10× higher
-  Peak: ~25K notifications / s
+Two distinct problems get bundled under "don't spam users" and deserve separate mechanisms:
 
-Discord (Discord Engineering blog, 2022–2023):
-  ~3B platform push notifications / month  ≈ 1.2×10^3 / s avg
-  Plus hundreds of millions of in-app messages
+1. **Dedup** — the same logical event fired more than once (retry, double-publish, race condition) should collapse into one send. Implement with the caller-supplied `dedup_key`: before enqueuing, do a conditional write (`SET dedup:{key} NX EX 300`) against a fast key-value store; if the key already exists, drop the duplicate.
+2. **Rate limiting** — a user simply receiving too many notifications in a short window, even if each one is logically distinct (ten separate "someone commented" events in two minutes). Cap per-user, per-category sends over a rolling window (e.g., max 3 social pushes per 10 minutes) and either drop, delay, or **digest** — combine into one "5 new comments" summary notification, which is usually the better product outcome than dropping silently.
 
-WhatsApp (Meta quarterly disclosures):
-  ~100B messages / day  ≈ 1.2×10^6 / s  (chat, not push — but shows scale)
-```
-
-### Provider quota math
-
-```
-APNs (Apple-published HTTP/2 guidelines):
-  Per-topic throughput: no fixed limit; Apple recommends a queue and uses
-  HTTP status codes to indicate backpressure.
-  Cold-token rate: throttle to ~10–50 new tokens/s per connection to avoid 429.
-
-FCM (Firebase docs):
-  HTTP v1: default per-project quota is 250K–500K messages / min depending on tier.
-  Per-device: no hard cap, but recommend chunking fanout at 500 devices / batch.
-  ≈ 5K / s sustained,  ~20K / s burst per project.
-
-Twilio SMS (public docs):
-  Standard tier: 1 msg/s per number (US long-code).
-  Short-code: 100–400 msg/s.
-  Toll-free: ~3 msg/s.
-  Throughput ceiling = Σ per-number caps. To send 1M SMS in 1h: need ~300 short-codes
-  or one short-code + 1h time window.
-
-SendGrid / SES:
-  SendGrid: 10K emails/s on Pro tier; throttled by reputation over time.
-  SES: 50 msgs/s default (production access can lift to thousands/s).
+```mermaid
+sequenceDiagram
+    participant P as Producer
+    participant I as Ingestion API
+    participant D as Dedup store
+    participant R as Rate limiter
+    participant Q as Channel queue
+    P->>I: POST notification (dedup_key=X)
+    I->>D: SETNX dedup:X
+    D-->>I: key was new
+    I->>R: check rate budget for user/category
+    R-->>I: under budget
+    I->>Q: enqueue send
 ```
 
-### Storage and dedup sizing
+### Reliability: retries, dead-letter queues, idempotency
 
-```
-Per-notification record:
-  Fields: id (16 B), user (16 B), channel (4 B), template (16 B),
-          priority (4 B), status (4 B), timestamps (16 B), payload (~200 B)
-  ≈ 300 B raw, compressed ~150 B
+Every provider call can fail transiently (network blip, 5xx, timeout), and the retry policy needs to distinguish retryable failures from terminal ones (invalid recipient, permanently revoked token) so you don't burn retry budget on something that will never succeed.
 
-10M push/day × 300 B = 3 GB / day  ≈ 1.1 TB / year
-1M SMS/day  × 300 B = 300 MB / day ≈ 110 GB / year
-5M email/day × 300 B = 1.5 GB / day ≈ 550 GB / year
+- Use exponential backoff with jitter: base 500ms, doubling, capped at 30s, max 5 attempts for standard priority; fewer, faster attempts for critical priority since a 2-second SLA leaves no room for a 30-second backoff.
+- Once the retry budget is exhausted, park the message in a dead-letter queue with full context (payload, attempt errors, timestamps) rather than dropping it, so it can be inspected and safely replayed.
+- Every send should be idempotent from the provider's point of view where supported: pass a client-generated idempotency key so a network timeout on your side (where you don't know if the send happened) doesn't produce a duplicate on retry.
 
-Total logs over 1 year: ~1.8 TB / year.  Cheap; keep hot for 30 days, archive 7 years.
-
-Dedup store:
-  Idempotency keys live in Redis with 24h TTL.
-  16M unique events / day × 50 B key + value = 800 MB resident.
-  → Single Redis node adequate up to ~50M / day before sharding.
+```mermaid
+flowchart LR
+    SEND["Attempt send"] --> OK{"Success?"}
+    OK -->|"yes"| DONE["Mark delivered"]
+    OK -->|"no, retryable"| BACKOFF["Backoff + retry"]
+    BACKOFF --> SEND
+    OK -->|"no, terminal or max retries"| DLQ["Dead-letter queue"]
+    DLQ --> REVIEW["Manual/automated replay"]
 ```
 
-### Cost shape (rough)
+### Delivery receipts and analytics
 
-```
-SMS at $0.01 / msg:  1M / day = $10K / day   = $3.6M / year
-Email at $0.0001:    5M / day = $500 / day    = $180K / year
-Push at $0 (provider) but compute: 10M × ~50 ms = 500K CPU·s/day ≈ 5–10 EC2 m5.large equiv
+Providers report outcomes asynchronously — APNs/FCM give send-level errors immediately but not "the user saw it"; email and SMS vendors send delivery/bounce/open webhooks minutes later. Model this as a status state machine (`queued -> sent -> delivered -> opened`, with `failed`/`bounced` as terminal branches) rather than a boolean, and expose a query API so producers can check "did this land" instead of assuming success from the original 200.
 
-Push is by far the cheapest *provider-side*; SMS is the cost driver.
-This is why campaigns default to push and SMS is gated behind transactional triggers.
-```
+### Template management and localization
 
----
+Keep rendered content out of producer services entirely — they pass a template id and variables, never a rendered string. Store templates versioned per locale (`order_shipped_v3.en-US`, `order_shipped_v3.es-MX`), falling back to a default locale when a translation is missing rather than failing the send. This also gives you one place to enforce compliance boilerplate (unsubscribe links, "reply STOP") without every producer team remembering to add it.
 
-## Step 6 — ASCII Architecture Diagrams
+## Trade-offs
 
-### 6.1 — End-to-end notification flow (logical)
-
-```
-   ┌────────────────────────┐
-   │   Trigger Sources      │
-   │  (Services / Client /  │
-   │    Scheduled Jobs)     │
-   └────────────┬───────────┘
-                │  notification.requested
-                ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                  Notification API / Servers              │
-   │  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
-   │  │ Auth / AuthZ│  │ Rate-limit  │  │ Idempotency dedup│  │
-   │  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
-   │         └────────────────┴──────────────────┘            │
-   │  ┌─────────────┐  ┌─────────────┐  ┌──────────────────┐  │
-   │  │ Preferences │  │ Template    │  │ Recipient lookup │  │
-   │  │ (opt-out,   │  │ render      │  │ (cache + DB)     │  │
-   │  │  quiet hrs) │  │             │  │                  │  │
-   │  └──────┬──────┘  └──────┬──────┘  └────────┬─────────┘  │
-   └─────────┼────────────────┼──────────────────┼────────────┘
-             │                │                  │
-             ▼                ▼                  ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │   Per-Channel Priority Queues                            │
-   │   ┌──────────────────┐  ┌─────────────────────────────┐  │
-   │   │ push.tx.q  (high)│  │ push.mkt.q  (low)           │  │
-   │   │ sms.tx.q   (high)│  │ sms.mkt.q   (low)           │  │
-   │   │ email.tx.q (high)│  │ email.mkt.q (low)           │  │
-   │   └──────────────────┘  └─────────────────────────────┘  │
-   └─────┬──────────┬──────────┬──────────┬──────────┬─────────┘
-         │          │          │          │          │
-         ▼          ▼          ▼          ▼          ▼
-   ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐ ┌──────────┐
-   │ Push     │ │ Push     │ │ SMS      │ │ Email    │ │ Email    │
-   │ workers  │ │ workers  │ │ workers  │ │ workers  │ │ workers  │
-   │ (tx)     │ │ (mkt)    │ │          │ │ (tx)     │ │ (mkt)    │
-   └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘ └────┬─────┘
-        │            │            │            │            │
-        ▼            ▼            ▼            ▼            ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │                Third-Party Providers                     │
-   │      APNs / FCM      Twilio / Vonage     SES / SendGrid  │
-   └──────────────────────┬───────────────────────────────────┘
-                          │
-                          ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │              Devices / Phones / Inboxes                  │
-   └──────────────────────────────────────────────────────────┘
-                          │  webhooks (delivered, opened, bounced)
-                          ▼
-   ┌──────────────────────────────────────────────────────────┐
-   │   Analytics Ingest   ──►   Analytics / BI / Monitoring  │
-   └──────────────────────────────────────────────────────────┘
-```
-
-### 6.2 — Sequence: transactional push with retry
-
-```
-  Trigger    Notif.API    Dedup     Prefs    Template     Queue      PushWorker     APNs      Device
-    │            │          │         │         │            │           │            │          │
-    │ POST       │          │         │         │            │           │            │          │
-    │───────────►│          │         │         │            │           │            │          │
-    │            │ SETNX    │         │         │            │           │            │          │
-    │            │─────────►│         │         │            │           │            │          │
-    │            │ OK       │         │         │            │           │            │          │
-    │            │◄─────────│         │         │            │           │            │          │
-    │            │ GET prefs│         │         │            │           │            │          │
-    │            │──────────────────►│         │            │           │            │          │
-    │            │ optIn=true,        │         │            │           │            │          │
-    │            │ quiet=false       │         │            │           │            │          │
-    │            │◄──────────────────│         │            │           │            │          │
-    │            │ render(template, params)   │            │           │            │          │
-    │            │────────────────────────────►│            │           │            │          │
-    │            │ payload                    │            │           │            │          │
-    │            │◄─────────────────────────── │            │           │            │          │
-    │            │ enqueue(payload)            │            │           │            │          │
-    │            │───────────────────────────────────────► │           │            │          │
-    │  202       │                              │           │           │            │          │
-    │◄───────────│                              │           │           │            │          │
-    │            │                              │   dequeue │            │            │          │
-    │            │                              │──────────►│            │            │          │
-    │            │                              │           │ POST push  │            │          │
-    │            │                              │           │───────────►│            │          │
-    │            │                              │           │  500      │            │          │
-    │            │                              │           │◄───────────│            │          │
-    │            │                              │           │ backoff+retry          │          │
-    │            │                              │           │───────────►│            │          │
-    │            │                              │           │  200      │            │          │
-    │            │                              │           │◄───────────│            │          │
-    │            │                              │           │          deliver       │          │
-    │            │                              │           │            │──────────►│          │
-    │            │                              │           │            │            │ visible  │
-    │            │                              │           │            │            │ on phone │
-```
-
-### 6.3 — Fanout for large marketing campaign
-
-```
-       Campaign Trigger
-              │
-              ▼
-    ┌──────────────────┐
-    │  Audience        │   select 10M users from user table
-    │  selection job   │   partition into 1K chunks of 10K users
-    └────────┬─────────┘
-             │  chunk_id, user_ids[]
-             ▼
-    ┌──────────────────┐
-    │  Fanout workers  │   many workers, each handles some chunks
-    └────┬───┬───┬─────┘
-         │   │   │
-         ▼   ▼   ▼
-   ┌──────────────────────┐
-   │ Per-user: enqueue to │   one message per (user, channel, template)
-   │ channel queues       │   → tens of millions of queue messages
-   └──────────────────────┘
-
-   Use:
-     • SQS / Kafka with multiple partitions
-     • Rate limit per user (token bucket) so 1 user doesn't get 100 alerts
-     • Throttle per provider to stay under SES / Twilio quotas
-     • Priority: marketing = LOW, transactional = HIGH
-```
-
----
-
-## Step 7 — Trade-off Tables
-
-### 7.1 — Message queue choices
-
-| Queue | Throughput | Durability | Ordering | Ops complexity | Best fit |
+| Approach | Latency | Complexity | Cost | Consistency guarantee | Ops burden |
 |---|---|---|---|---|---|
-| **Kafka** | Very high | Replicated, durable | Per-partition order | High (ZooKeeper/KRaft) | High-volume event streams |
-| **SQS** | High | At-least-once, durable | None | Very low | AWS-native, simplest ops |
-| **RabbitMQ** | Medium-high | Durable with publisher confirms | Per-queue FIFO | Medium | Mixed protocols, low-latency |
-| **NATS / JetStream** | Very high | Optional durable streams | Per-stream | Low–medium | Lightweight, multi-region |
-| **Redis Streams** | High | Optional | Per-stream | Low | Low-latency, small scale |
-| **In-process channel** | Highest | None | n/a | Trivial | Worker-internal handoff only |
+| Single shared queue for all channels | Low when healthy, catastrophic under partial outage | Low | Low | Best-effort, in-order per queue | Low until an incident, then high |
+| Per-channel queues (recommended) | Consistent, isolated per channel | Medium | Medium | At-least-once per channel | Medium |
+| Synchronous send in the ingestion API (no queue) | Very low, but couples caller to provider latency | Low | Low | None — caller retry logic becomes your retry logic | Low, but fragile |
+| Push via polling (client pulls inbox on interval) | High (bounded by poll interval) | Low | Low (no persistent connection) | Simple, no dedup complexity | Low |
+| Push via persistent connection (websocket/long-poll) for in-app | Very low | High (connection state at scale) | Higher (idle connections) | Requires connection-aware routing | High |
+| Single SMS/email vendor, no failover | Low complexity | Low | Lowest | Fails open to vendor's own SLA | Low until vendor outage |
+| Multi-vendor with circuit breaker | Slightly higher (health checks) | Higher | Higher (two contracts) | Improved effective availability | Medium |
 
-### 7.2 — Channel selection for a given notification type
+The general shape here: simpler options are cheaper on a good day and dramatically worse on a bad one. Notification systems get judged by their bad days — a provider outage, a misfiring marketing job — far more than by steady-state throughput, so it's usually correct to pay the complexity cost for isolation and failover up front.
 
-| Channel | Latency | Cost / msg | Reach | Reliability | Use case |
-|---|---|---|---|---|---|
-| **WebSocket / in-app** | < 100 ms | Compute only | App open | High when connected | Live updates |
-| **Mobile push (APNs/FCM)** | Seconds | ≈ $0 | High (smartphone owners) | High (best-effort delivery) | Default for most |
-| **Email** | Minutes | ~$0.0001 | Universal | High w/ proper DKIM/SPF | Receipts, digests |
-| **SMS** | Seconds | ~$0.01 | Near-universal on mobile | Highest per recipient | 2FA, OTP, urgent alerts |
-| **Voice call** | Seconds | ~$0.05 | High | Highest | Critical, urgent, fall-back |
-| **Web push (browser)** | Seconds | ≈ $0 | Desktop / laptop browsers | Medium | Re-engagement for web users |
-| **Slack / Teams / WhatsApp** | Seconds | ≈ $0 (API rate limits) | Opt-in business users | High | B2B notifications |
+## Failure Modes and Pitfalls
 
-### 7.3 — Push vs pull for fanout
+- **Thundering herd on quiet-hours boundary.** Naively queuing "deliver at 7:00 AM local time" for every user in a timezone creates a spike exactly at the boundary. Jitter the release window (7:00-7:10) instead.
+- **Token churn causing silent delivery loss.** If you don't act on provider "invalid token" responses, your delivery-rate metric quietly degrades until a user complains they "never get notifications."
+- **Retry storms amplifying an outage.** Immediate, backoff-free retries across all workers can be the thing that keeps a degraded provider unhealthy, or that exhausts your own connection pool.
+- **Confusing "accepted" with "delivered."** Producer teams assume a 200 from your API means the user got the message. Make status-query semantics explicit, and consider webhooks back to producers for critical types.
+- **Preference logic evaluated too late.** If dedup/rate-limit/preference checks live inside the channel worker instead of the fanout router, you pay queueing cost for messages that should never have been sent, and one channel's opt-out bug doesn't protect the others.
+- **Marketing bulk jobs sharing infrastructure with transactional sends.** The most common real incident: a promotional batch saturates the same pool OTP codes go through, and password resets start timing out during a sale. Isolate priority lanes physically, not just with a field everything still funnels through.
+- **Under-testing localization fallback.** A missing translation caught only in production sends blank content or crashes the render step — always test the default-locale fallback explicitly.
+- **Treating SMS cost as an afterthought.** Because SMS is the smallest volume slice, teams under-monitor it, and a retry-loop bug can produce a large, real bill before anyone notices.
 
-| Approach | Latency | Cost | Read-side scaling | Best fit |
-|---|---|---|---|---|
-| **Fanout-on-write (push to inbox)** | Low (pre-computed) | High write | Easy | Active users, social feed, alerts |
-| **Fanout-on-read (pull at read time)** | Higher (compute on read) | Low write | Hard (must scale reads) | Inactive users, infrequent engagement |
-| **Hybrid (push for normal, pull for celebs)** | Medium | Balanced | Medium | Most real systems |
+## Real-World Systems
 
-### 7.4 — Idempotency key strategies
+Large chat and social platforms operating at hundreds of millions of daily push notifications typically separate push infrastructure by OS vendor at the transport layer, since APNs and FCM differ in connection model, payload limits, and delivery guarantees. Business logic (should this user get this notification) stays vendor-agnostic; the wire protocol to Apple's and Google's gateways does not, and is usually owned by a small dedicated team — the provider-adapter pattern described above.
 
-| Strategy | Granularity | Storage | Trade-off |
-|---|---|---|---|
-| **Per-event UUID** | One key per logical event | Redis SETNX w/ TTL | Simple; requires caller discipline |
-| **Per-(user, template, day) hash** | One key per user per template per day | Same | Reduces storage; can't distinguish events |
-| **Two-tier (event UUID + content hash)** | Highest precision | Higher storage | Eliminates duplicates from both upstream + retries |
-| **Provider-side dedup (SendGrid dedup-id)** | Per-message ID | At provider | Belt-and-suspenders; provider must support |
+E-commerce and marketplace platforms commonly separate "transactional" from "promotional" traffic at the infrastructure level — different sending domains for email (to protect sender reputation), different rate-limit budgets, often different vendor contracts — so a promotional email bounce/complaint storm can never affect the deliverability of an order confirmation.
 
----
+Messaging apps that support muted chats generally implement mute/quiet-hours as a check before fanout rather than a client-side filter, since pushing that decision to the client wastes provider quota and battery on notifications the user will never see, and it centralizes the audit trail for support and compliance.
 
-## Step 8 — Real-World Case Studies
+Companies with SMS-heavy authentication flows commonly run two or more SMS vendor contracts simultaneously, routing by destination country or carrier, both for cost arbitrage (rates vary widely by vendor and corridor) and resilience — a single vendor's regional outage shouldn't lock users out of login.
 
-### 8.1 — Slack notifications (multi-channel)
+Publicly documented incidents at large tech companies have repeatedly shown notification backlogs handled by prioritized draining rather than strict FIFO catch-up: replaying an hour-long backlog in arrival order would deliver a stale "your flight is boarding" alert well after boarding closed, so mature systems attach a time-to-live at dequeue time and drop sends that are no longer relevant instead of blindly delivering everything queued.
 
-Public talks from Slack engineering (SREcon, Conf) and Slack's status-page history reveal:
+## Interview Q&A
 
-- **Per-workspace routing.** Each workspace has its own notification pipeline and message store. Cross-workspace scale achieved by sharding workspaces onto notification clusters.
-- **Channel-specific throttling.** Slack enforces a per-channel rate limit (typ. ~50 messages / 10 s per channel) to avoid spam in active channels; this is enforced in the server tier before dispatch to FCM/APNs.
-- **Push fallbacks.** Email digest is the always-available fallback when push fails or the user is offline; "Mark all as read" works even when push delivery is delayed because the source of truth is the Slack server, not the device.
-- **Service-side rendering of push body.** Slack generates push previews server-side because the device may not have fetched the message yet (offline / slow network).
+**Q: How would you guarantee a critical notification (OTP, fraud alert) isn't delayed behind a backlog of bulk marketing sends?**
+Physically isolate the pipelines: separate queues, worker pools, and ideally a separate provider contract for critical traffic, driven by the `priority` field at ingestion. A shared queue with only a priority sort field still lets one giant bulk job monopolize workers mid-drain.
 
-### 8.2 — Discord's push pipeline
+**Q: A user says they got the same push notification three times. How do you debug it?**
+Check whether the producer set `dedup_key` consistently (a retry with a new key looks like a new event). Check whether the dedup store's TTL was shorter than the producer's retry window. Also rule out multiple device tokens for one user each independently receiving a send — that's expected multi-device behavior, not a duplicate bug.
 
-Discord publishes extensively on their notification architecture:
+**Q: How do you handle a user with five registered devices and preferences that seem to conflict?**
+Preferences are evaluated per user/category/channel, not per device — once a channel is enabled for a category, fan out to all valid tokens for that user on that channel. Per-device muting is a separate, optional layer, usually solved by letting a device deregister itself.
 
-- **Per-user notification settings** stored as a bitfield (which channel categories produce notifications, per-channel overrides, mute durations). Bitfield fits in a few bytes so the user cache is hot.
-- **Ratelimit push notifications per user** with a token bucket per (user, type) so a single high-activity channel can't drive all push slots.
-- **Use of platform push (APNs/FCM) for "you have a new message" only.** The actual content is fetched when the user opens the app. This minimizes push payload and bandwidth.
-- **Backpressure to clients** — when a guild is "spammy" the client receives a batched summary instead of individual pushes.
+**Q: Why not just call the SMS/email vendor synchronously from the ingestion API and skip the queue?**
+It couples your API's availability and latency to a third party you don't control, and you lose the ability to retry, prioritize, or rate-limit independently of the caller's request lifecycle. Queueing decouples "accepted" from "delivered," the whole point of an asynchronous system.
 
-### 8.3 — Instagram's fan-out and notifications
+**Q: How would you localize a notification when the user's preferred language has no translation for a brand-new template?**
+Fall back to a configured default locale rather than failing the send or showing a placeholder key. Flag the missing translation to a monitoring dashboard for content teams to backfill, but never block delivery on it.
 
-From Instagram Engineering blog:
+**Q: How do you prevent a runaway internal job from sending millions of unwanted notifications?**
+Rate-limit at the ingestion API per producer service/API key, not just per end user, so a buggy job hits a ceiling before flooding the pipeline. Combine with per-user rate limits and dedup as a second layer.
 
-- **Async fanout-on-write** for "follower got a new post" notifications. The post service writes a tombstone record to a per-user "notifications inbox" keyed in a key-value store.
-- **Aggregation rules:** if a celebrity you follow posts N times in M minutes, you get *one* digest push, not N. Implemented as a stream-aggregation step between the post service and the notifier.
-- **TTL on inbox items** so old unread notifications fall off without explicit GC.
+**Q: What's your strategy when a channel's queue backlog grows unboundedly during a provider outage?**
+Alert on queue depth and age, apply a time-to-live so stale messages are dropped rather than delivered late, and load-shed the lowest-priority tier first to protect the SLA for traffic that matters most.
 
-### 8.4 — Apple's APNs
+## Glossary
 
-APNs is one of the largest push systems in the world. Public docs and WWDC talks reveal:
-
-- **HTTP/2 connection multiplexing** with persistent connections to APNs; providers maintain one or more long-lived HTTP/2 streams per environment (sandbox vs production).
-- **Status codes as backpressure.** `410 Gone` (uninstall), `400 BadDeviceToken`, `429 TooManyRequests` (with `Retry-After`). Providers must read and prune accordingly.
-- **Collapse key (legacy) / apns-collapse-id.** Multiple messages with the same collapse ID are delivered as one. Useful for "score updated" notifications where only the latest matters.
-- **VoIP push** uses a separate topic and a different payload format; misuse of VoIP for non-call notifications is grounds for App Store rejection.
-
-### 8.5 — Google's FCM
-
-- **Topic messaging** (subscribe by topic; FCM fans out) vs **token messaging** (one device). Topic messaging is convenient but only suitable for public broadcast (sports scores) — never for per-user content because topic subscriptions are visible to other apps.
-- **Data messages vs notification messages.** Data messages are handled by the app; notification messages are auto-rendered by the OS. Most teams send both: notification for instant visible alert, data payload for the app to fetch context.
-- **Web push (W3C Push API)** uses FCM as the relay when running in Chrome on Android; this is the only stable Web push path on mobile.
-
-### 8.6 — Pinterest's notification infrastructure
-
-From Pinterest Engineering blog (2017–2021):
-
-- **Three-stage pipeline:** trigger → enrichment (merge user prefs, recommendation model output) → dispatch (multi-channel send). Enrichment is the largest stage and is fully async with retry.
-- **ML-driven send-time optimization** — instead of pushing a notification immediately, score (user, notification, send_time) and defer if predicted engagement is low at this hour.
-- **Channel selection as an ML prediction.** Push vs email vs SMS is itself an output of a model — the system chooses the channel most likely to drive the user back.
-
----
-
-## Step 9 — Common Pitfalls and Failure Modes
-
-### 9.1 — Lost notifications on worker crash (no durable ack)
-
-Symptom: a transactional "order shipped" email never arrives after a deploy.
-
-Cause: the worker calls the provider, gets a slow response, the provider eventually delivers — but the queue already retried because we didn't ack. OR: worker crashes after the provider accepted the message but before we logged "sent". The retry causes a duplicate, OR the worker was holding the message in memory and it dies.
-
-Fix: ack the queue message **only after** the provider returns success AND we persist a "sent" record. Use a transactional outbox: write the "to-send" record to a DB row in the same transaction as the queue insert, then update status to "sent" after the provider acks. This survives crashes between provider call and ack.
-
-### 9.2 — APNs "BadDeviceToken" sprawl
-
-Symptom: 30% of push sends fail with 400 BadDeviceToken; aggregate stats look bad.
-
-Cause: tokens aren't being pruned when APNs returns 410 Gone or 400 BadDeviceToken. New app installs get new tokens but old tokens linger in the DB forever.
-
-Fix: aggressively prune on every 400 / 410 response. Run a daily background sweep that posts a single test push per token to detect zombies; expect to prune 5–15% of tokens per quarter.
-
-### 9.3 — Provider outage cascades
-
-Symptom: when Twilio has an outage, the whole notification service becomes unhealthy because health checks hit Twilio, and timeouts block the workers.
-
-Fix: **circuit breaker** per provider; **bulkhead** (separate thread pool per provider); queue isolation so an SMS outage doesn't back up the push queue; explicit provider failover where the contract allows (e.g., two SMS providers, route by region).
-
-### 9.4 — User spam and "notification fatigue"
-
-Symptom: open rates drop from 40% to 5% over six months; users opt out en masse.
-
-Cause: no per-user rate limit; marketing team over-sends because the cost is low and the click attribution is generous.
-
-Fix: per-user token bucket per category (marketing / social / transactional). Transactional always passes through. Add a dashboard showing opt-out rate per campaign so PMs see the cost.
-
-### 9.5 — Quiet hours / timezone bugs
-
-Symptom: a user in Tokyo gets a "good morning" push at 3 PM their time.
-
-Cause: server sends in UTC and the device shows it in local time, OR the quiet-hours preference is in the user's timezone but the server uses the org's timezone.
-
-Fix: store preferences with explicit timezone; evaluate quiet hours server-side in the user's timezone using a library like `zoneinfo` / Luxon; never trust device-local interpretation of a server timestamp.
-
-### 9.6 — Template regression breaks production sends
-
-Symptom: a Jinja typo in `{{ order.eta }}` (undefined variable) causes every transactional email to throw and dead-letter.
-
-Fix: template compilation step on save (catch errors before deploy); template version pinning (callers specify `templateId + version`); staged rollout of new template versions to a sample of users first.
-
-### 9.7 — PII in logs and analytics
-
-Symptom: phone numbers and email addresses show up in error logs and analytics pipelines; a leak becomes a GDPR / CCPA incident.
-
-Cause: developers log the full notification payload during debugging; analytics ingests the raw event without scrubbing.
-
-Fix: structured logging with explicit allowlist fields; PII is hashed before analytics; rate-limit raw payload access; audit log shows who accessed PII fields.
-
-### 9.8 — Idempotency key collision
-
-Symptom: two unrelated events share the same idempotency key; second event is dropped as a duplicate.
-
-Cause: idempotency key is generated from `(templateId, userId)` only; collision is easy when both events use the same template for the same user.
-
-Fix: include a high-entropy caller-supplied ID, or generate a UUIDv4 per logical event. Reject empty / too-short keys.
-
----
-
-## Step 10 — Interview Q&A
-
-### Q1. "Walk me through what happens when a user gets 100 notifications in one minute because of a misconfigured cron job."
-
-**Answer sketch:**
-Two protections: **per-user rate limit** at the notification API (token bucket — default e.g. 10 notifications / minute / user / category), and **per-provider rate limit** at the worker (token bucket against APNs/FCM/SES). The cron job emits, the API applies the per-user cap and drops or aggregates the rest. Even if the API is bypassed (e.g., direct DB write), the provider cap at the worker layer prevents IP-level throttling. Aggregation rule: "if > 3 notifications to same user in 5 minutes, send one digest with a count." This is the same pattern Slack and Discord use to prevent the "channel went crazy" notification storm.
-
-### Q2. "How do you guarantee that a 2FA code delivered via push reaches the user even if APNs is degraded?"
-
-**Answer sketch:**
-Multi-channel redundancy. The same event flows into a priority queue with **two or more providers**: push first; if APNs doesn't ack within 2 s (or returns a throttling response), the system falls over to SMS. If both fail, the code is held in the queue with retries; the API returns "still working" and the client polls. The fallback is **bounded** — we don't burn SMS budget for marketing — but for 2FA / OTP, push → SMS → voice is a tiered escalation. This is what banks do.
-
-### Q3. "Capacity estimation — we have 50M users, each gets on average 5 push notifications per day. How big is the queue infrastructure?"
-
-**Answer sketch:**
-50M × 5 = 250M notifications / day = 250 × 10^6 / 86,400 ≈ 2,900 / s average. Peak: 5× ≈ 15K / s. Each notification enqueues one Kafka message (typ. 1 KB) — that's 15 MB/s at peak. A 3-broker Kafka cluster with replication factor 3 and modest brokers handles this easily (target broker throughput ~50 MB/s each). On the worker side: each push call to APNs/FCM takes ~30 ms; 15K / s ÷ (1000 ms / 30 ms) = 450 concurrent workers needed. So ~500 workers with headroom. Total infra: 3 Kafka brokers + 500 worker pods = small.
-
-### Q4. "Why use message queues instead of calling APNs/FCM directly?"
-
-**Answer sketch:**
-Three reasons:
-1. **Burst absorption.** A campaign trigger can emit 10M notifications in 30 seconds; calling APNs directly means 333K QPS for 30 seconds — most providers throttle this. A queue spreads the spike over minutes.
-2. **Retry semantics.** If a worker crashes mid-send, the queue holds the message; a direct call loses it.
-3. **Backpressure decoupling.** If a provider degrades, the queue grows but the API tier stays healthy; operators see the backlog as a metric.
-
-The cost is operational complexity (Kafka cluster, partition strategy, ordering guarantees). For a small system (sub-1M notifications / day) the queue may be overkill — a Postgres-backed job queue (Sidekiq, Celery) is simpler and adequate.
-
-### Q5. "How do you handle template localization across i18n?"
-
-**Answer sketch:**
-Templates are keyed by `(templateId, locale, channel)`. The notification server looks up the user's locale preference, picks the right template, and renders. Locale lookup happens in the cache layer, not per-render. For SMS (160 chars / segment), localization is critical because machine translation can break a brand name; some teams ban auto-translation and require human-approved templates per locale.
-
-### Q6. "What's the difference between fan-out-on-write and fan-out-on-read here?"
-
-**Answer sketch:**
-**Fan-out-on-write:** when event X is published, fan it out to all recipient inboxes immediately. Latency on read is zero, but a viral event (10M recipients) writes 10M inbox rows. **Fan-out-on-read:** don't fan out at write; when user U opens the app, compute their inbox by querying the events from everyone they follow. Write is cheap; read is expensive. Most notification systems use **fan-out-on-write** because notifications are time-sensitive — a notification that arrives an hour late is a bug. The chapter's hybrid pattern (push for normal, pull for celebs) is the right answer for social feeds but **not** for transactional alerts — those should always push.
-
-### Q7. "How do you A/B test notification content?"
-
-**Answer sketch:**
-Templates are versioned. Each version is a bucket; users are hashed into a bucket by `(userId, experimentId)`. The notification server picks the version per user at render time and tags the resulting notification with `(experimentId, bucket)`. Analytics join delivery / open / click back to bucket and compute the lift. Stop conditions: pre-registered sample size and minimum detectable effect; if a version wins, promote it as default. Same pattern as web A/B testing; the only nuance is that notifications have to **fall back gracefully** if the experiment platform is down — never let A/B plumbing block a transactional send.
-
----
-
-## Step 11 — Glossary
-
-| Term | Definition | Common misconception |
+| Term | Common misconception | Precise definition |
 |---|---|---|
-| **APNs** | Apple Push Notification service — Apple's gateway for delivering pushes to iOS/macOS devices. | "Apple delivers to the app." APNs delivers to the OS; the OS routes to the app via the device token + topic. |
-| **FCM** | Firebase Cloud Messaging — Google's push gateway for Android, Chrome, and iOS apps. | "Replaces APNs." No — you still need APNs for iOS; FCM is a thin wrapper that integrates with APNs. |
-| **Device Token** | Opaque identifier assigned by APNs/FCM to a (device, app) pair. | "Permanent." Tokens rotate on OS upgrade, app reinstall, or device restore. |
-| **Idempotency Key** | A unique identifier attached to a logical notification to prevent duplicate sends. | "Optional." Without it, every retry produces a user-visible duplicate. |
-| **At-Least-Once Delivery** | Delivery guarantee that a message is delivered one or more times; never zero times. | "Equals exactly-once." No — duplicates are possible; consumers must dedupe. |
-| **Dead-Letter Queue (DLQ)** | A holding queue for messages that failed after N retries, for human inspection. | "Automatically fixed." DLQ is a triage mechanism; nothing auto-resolves from it. |
-| **Token Bucket** | A rate-limiting algorithm that refills tokens at a fixed rate up to a cap; each request consumes one. | "Smooth." It's not smooth — it allows bursts up to the cap, then enforces steady-state. |
-| **Soft Real-Time** | Delivery target measured in seconds, not milliseconds; a small delay is acceptable. | "Best-effort." Soft real-time is still a *requirement*; the system must be tuned to meet it, even if not as strict as hard real-time. |
-| **Provider** | A third-party service (APNs, FCM, Twilio, SES) that ultimately delivers the message. | "We own delivery." We almost never own last-mile delivery; we own the contract and retry semantics. |
-| **Circuit Breaker** | A pattern that trips open after a threshold of failures and short-circuits subsequent calls until a cooldown. | "Replaces retries." It's complementary: retry transient errors inside the closed breaker, fail fast when the breaker is open. |
-| **Collapse Key** | An identifier that allows APNs to deliver only the most recent of a group of messages (e.g., live score updates). | "Standard across providers." APNs-specific concept; FCM equivalent is `collapse_key`. |
-| **Webhook** | An HTTP callback the provider invokes to notify us of delivery events (delivered, bounced, opened). | "Reliable." Webhooks are at-most-once from the provider side; we must sign and dedupe. |
+| Fanout | That it just means "send to many people" | The step where one logical event is expanded into one or more per-channel, per-recipient delivery tasks based on preferences and applicable channels |
+| Idempotency key | That it's the same thing as a dedup key | A client-supplied token passed to a provider call so that retrying the exact same call after an ambiguous failure (e.g., timeout) does not produce a duplicate side effect on the provider's side |
+| Dead-letter queue | That it means the message is deleted | A holding queue for messages that exhausted retries, preserved with full failure context so they can be inspected or safely replayed later |
+| At-least-once delivery | That it guarantees no duplicates | A guarantee that a message will be delivered one or more times, meaning consumers must handle duplicates themselves (usually via dedup keys) |
+| Circuit breaker | That it's just a retry limit | A stateful component that stops sending traffic to a failing dependency once its error rate crosses a threshold, and periodically probes to see if it has recovered |
+| Quiet hours | That it's a single global setting | A per-user, often per-timezone, configurable window during which non-critical notifications are suppressed or deferred rather than delivered immediately |
+| Delivery receipt | That "sent" and "delivered" mean the same thing | An asynchronous confirmation from a channel provider that a message reached its destination (or bounced/failed), distinct from and later than the initial "accepted for sending" acknowledgment |
+| Backoff with jitter | That jitter is a minor optimization | Randomizing the delay before a retry so that many clients failing at the same moment don't retry in lockstep and re-trigger the same overload |
+| Priority lane | That marking a message "high priority" is sufficient on its own | A physically separate queue and worker pool (sometimes separate provider account) dedicated to a traffic class, so lower-priority volume cannot consume its capacity |
+| Template rendering | That it's just string interpolation | The process of resolving a versioned, localized template with runtime variables, including fallback locale resolution and injection of required compliance boilerplate |
+
+## Further Reading
+
+- [Firebase Cloud Messaging documentation](https://firebase.google.com/docs/cloud-messaging) — the canonical reference for how Android/cross-platform push delivery, token lifecycle, and message priority actually work.
+- [Apple APNs documentation](https://developer.apple.com/documentation/usernotifications) — authoritative source on iOS push payloads, token invalidation responses, and delivery guarantees.
+- [AWS Well-Architected Framework, Reliability Pillar](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/welcome.html) — solid general treatment of retries, backoff, circuit breakers, and dead-letter patterns applicable to any queue-based pipeline.
+- [Twilio's engineering blog](https://www.twilio.com/en-us/blog/engineering) — a major SMS/communications vendor writing publicly about delivery reliability, carrier filtering, and messaging infrastructure at scale.
+- [Kafka: The Definitive Guide (O'Reilly, free chapters available from Confluent)](https://developer.confluent.io/) — useful background on partitioned log queues, consumer groups, and throughput sizing referenced in the fanout deep dive.
+- [Google Cloud Pub/Sub documentation on message ordering and delivery](https://cloud.google.com/pubsub/docs/subscriber) — good concrete reference for at-least-once semantics and ordering keys, directly relevant to the per-topic ordering requirement discussed above.
